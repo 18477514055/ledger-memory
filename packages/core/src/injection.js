@@ -1,0 +1,827 @@
+/**
+ * 上下文注入引擎（SessionStart / PreInvocation / Stop 共享状态与渲染）
+ *
+ * v2.0.0 全面对齐能力：
+ * 1. 开局即推：活跃台账 + 记忆面地图 + 六维文件锚定地图（fileAnchor） + 目标树 + 交接单 + 最近的工作 + 被压段路标 + G6 能力引导
+ * 2. 防 Prompt 缓存破坏：PreInvocation 常态零注入；仅在台账变更 / 有回执 / 有欠账 / 达水位档位 / 检测到压缩时增量注入
+ * 3. G2 完整 0–100 区块绝对分数模型（weightMustInject / weightPrincipleScore / weightDoneCap / blockHistoryMax / maxReadChars）
+ *    开启 blockInjection 后输出达标正文 + 带分数与原因的折叠 TOC 目录
+ * 4. 顺应官方 100% 压缩：90% 警戒线保险预固化 + 压后自适应窗口预算高保真重注 + D208 设置快照
+ */
+import path from "node:path";
+import {
+  fnv1a,
+  formatLocalTime,
+  formatTimeAgo,
+  getPluginDataDir,
+  readJsonSafe,
+  writeJsonAtomic,
+} from "./utils.js";
+import { isFingerprintLine, stripFingerprints } from "./fingerprint.js";
+import {
+  discoverSubprojects,
+  getProjectStatus,
+  readManifest,
+  resolveProjectRoot,
+} from "./project.js";
+import { getSettingsBroadcast, normalizePressureTiers, resolveEffectiveSettings } from "./settings.js";
+import {
+  getLatestHandoff,
+  getTriageKeep,
+  getTriageKeepDetailed,
+  readCoreDocument,
+} from "./ledger.js";
+import { renderGoalTree } from "./cards.js";
+import { listExtensions } from "./extensions.js";
+import {
+  estimateTranscriptPressure,
+  getLatestActivityTimestampMs,
+  loadCapsule,
+  renderCapsuleText,
+  renderRecentWorkSection,
+} from "./logs-capsule.js";
+import {
+  evaluateCompactionGate,
+  loadCycleState,
+  markCycleEvent,
+  renderShadowedIndex,
+  runHighFidelityCompaction,
+} from "./compactor.js";
+import { renderSurfaceMap } from "./file-anchor.js";
+import { renderUnenabledCapabilitiesAndUpgrade } from "./capabilities.js";
+import {
+  TAIL_BUDGET_RATIO,
+  detectStaleLedgerBanners,
+  extractCycleTailFocus,
+  renderPostCompactionFourQuestions,
+  renderTailFocusSection,
+} from "./tail-focus.js";
+
+function sessionStatePath(conversationId) {
+  const safeId = String(conversationId || "default").replace(/[^a-zA-Z0-9_-]/g, "_");
+  return path.join(getPluginDataDir(), `session-state-${safeId}.json`);
+}
+
+function blockHistoryPath(projectRoot) {
+  const safe = fnv1a(String(projectRoot || "default"));
+  return path.join(getPluginDataDir(), `block-history-${safe}.json`);
+}
+
+export function loadSessionState(conversationId) {
+  return readJsonSafe(sessionStatePath(conversationId), {
+    conversationId,
+    lastInjectedHash: null,
+    lastRevision: null,
+    lastBroadcastSeq: 0,
+    firedPressureTiers: [],
+    lastCompactDetected: false,
+    lastCompactCount: 0,
+    lastObservedTokens: 0,
+    touchedFilesThisTurn: [],
+    ledgerWrittenAt: 0,
+    triageDoneAt: 0,
+    fileModifiedAt: 0,
+    pendingReceipts: [],
+    turnOwed: false,
+    lastUserTurnSig: null,
+    queriedMemoryThisTurn: false,
+    epilogueSentThisTurn: false,
+  });
+}
+
+export function saveSessionState(conversationId, state) {
+  writeJsonAtomic(sessionStatePath(conversationId), state);
+}
+
+/** 标记本回合已调用记忆查询工具（供 G1 epilogue.js 静默判定） */
+export function markMemoryQueried(conversationId) {
+  if (!conversationId) return;
+  const st = loadSessionState(conversationId);
+  if (!st.queriedMemoryThisTurn) {
+    st.queriedMemoryThisTurn = true;
+    saveSessionState(conversationId, st);
+  }
+}
+
+/** 记录本回合文件改动（供 PostToolUse 调用） */
+export function markFileModified(conversationId, filePath) {
+  if (!conversationId) return;
+  const st = loadSessionState(conversationId);
+  st.fileModifiedAt = Date.now();
+  if (filePath && !st.touchedFilesThisTurn.includes(filePath)) {
+    st.touchedFilesThisTurn.push(filePath);
+    if (st.touchedFilesThisTurn.length > 50) st.touchedFilesThisTurn = st.touchedFilesThisTurn.slice(-50);
+  }
+  st.turnOwed = true;
+  saveSessionState(conversationId, st);
+  markCycleEvent(conversationId, "modify", st.fileModifiedAt);
+}
+
+/** 记录本回合已完成台账落盘或分流（并登记回执与周期状态） */
+export function markLedgerProgress(conversationId, { kind = "write", receipt = null } = {}) {
+  if (!conversationId) return;
+  const st = loadSessionState(conversationId);
+  const now = Date.now();
+  if (kind === "write") {
+    st.ledgerWrittenAt = now;
+    markCycleEvent(conversationId, "flush", now);
+  }
+  if (kind === "triage") {
+    st.triageDoneAt = now;
+    markCycleEvent(conversationId, "triage", now);
+  }
+  if (st.ledgerWrittenAt >= st.fileModifiedAt) {
+    st.turnOwed = false;
+  }
+  if (receipt) {
+    st.pendingReceipts.push(`${formatLocalTime(now, true)} ${receipt}`);
+    if (st.pendingReceipts.length > 10) st.pendingReceipts = st.pendingReceipts.slice(-10);
+  }
+  saveSessionState(conversationId, st);
+}
+
+/**
+ * 将活跃台账按 Markdown 二级标题切分为区块（自动跳过指纹行，与 DSH 区块轴一致）
+ */
+export function splitMarkdownBlocks(rawText) {
+  const clean = stripFingerprints(rawText || "");
+  const lines = clean.split(/\r?\n/).filter((l) => !isFingerprintLine(l));
+  const blocks = [];
+  let current = { heading: "头部总纲", lines: [] };
+
+  for (const line of lines) {
+    const m = line.match(/^##\s+(.+)$/);
+    if (m) {
+      if (current.lines.length > 0) blocks.push({ ...current, text: current.lines.join("\n").trim() });
+      current = { heading: m[1].trim(), lines: [line] };
+    } else {
+      current.lines.push(line);
+    }
+  }
+  if (current.lines.length > 0) {
+    blocks.push({ ...current, text: current.lines.join("\n").trim() });
+  }
+  return blocks;
+}
+
+/** 更新区块变更热区历史（受 blockHistoryMax 约束） */
+function updateAndLoadBlockHistory(projectRoot, blocks, maxHistory = 30) {
+  if (!projectRoot) return {};
+  const p = blockHistoryPath(projectRoot);
+  const hist = readJsonSafe(p, {});
+  const now = Date.now();
+  let changed = false;
+
+  for (const b of blocks) {
+    const hash = fnv1a(b.text);
+    const prev = hist[b.heading];
+    if (!prev || prev.hash !== hash) {
+      hist[b.heading] = { hash, updatedAt: now, hits: (prev?.hits || 0) + 1 };
+      changed = true;
+    }
+  }
+
+  const keys = Object.keys(hist);
+  const limit = Math.max(5, Number(maxHistory) || 30);
+  if (keys.length > limit) {
+    const sorted = keys.sort((a, b) => (hist[b]?.updatedAt || 0) - (hist[a]?.updatedAt || 0)).slice(0, limit);
+    const trimmed = {};
+    for (const k of sorted) trimmed[k] = hist[k];
+    writeJsonAtomic(p, trimmed);
+    return trimmed;
+  }
+  if (changed) writeJsonAtomic(p, hist);
+  return hist;
+}
+
+/**
+ * G2：对单个活跃台账区块执行 0–100 绝对分数模型打分
+ * - 原则/底线/铁律/总纲/红线：保底 weightPrincipleScore（默认 85）
+ * - 进行中/下一步/阻塞/未完成/待办：加分
+ * - 当前聚焦文件命中（fileAnchor 开启）：加分
+ * - 近期热改区块（blockHistory）：加分
+ * - 已完成/已处理/已过期/变更登记历史区：封顶 weightDoneCap（默认 25）
+ */
+export function scoreLedgerBlock(block, idx, { anchorNames = [], blockHistory = {}, settings = {} } = {}) {
+  const principleFloor = Number(settings.weightPrincipleScore ?? 85);
+  const doneCap = Number(settings.weightDoneCap ?? 25);
+  const heading = String(block.heading || "");
+  const text = String(block.text || "");
+  const reasons = [];
+
+  let score = idx === 0 ? 75 : 45;
+  if (idx === 0) reasons.push("头部总纲");
+
+  const isPrinciple = /(?:总纲|原则|底线|红线|铁律|约束|规范|严禁|禁止)/.test(heading) ||
+    /(?:严禁|铁律|红线|根本原则)/.test(text.slice(0, 300));
+  const isActiveWork = /(?:当前|进展|进度|下一步|待办|进行中|阻塞|风险|必做|TODO|FIXME)/i.test(heading) ||
+    /-\s*\[\s\]/.test(text);
+  const isDoneOnly =
+    /(?:已完成|已归档|已处理|已过期|历史归档|作废|废弃)/.test(heading) ||
+    (/变更登记/.test(heading)) ||
+    (text.includes("- [x]") && !/-\s*\[\s\]/.test(text) && !isPrinciple && idx > 0);
+
+  if (isActiveWork) {
+    score += 25;
+    reasons.push("活跃进展");
+  }
+
+  if (settings.fileAnchor !== false && anchorNames.length > 0) {
+    const low = text.toLowerCase();
+    if (anchorNames.some((n) => n && low.includes(n))) {
+      score += 18;
+      reasons.push("聚焦文件命中");
+    }
+  }
+
+  const hRec = blockHistory[heading];
+  if (hRec && Date.now() - (hRec.updatedAt || 0) < 6 * 3600 * 1000) {
+    score += 10;
+    reasons.push("近期热改");
+  }
+
+  if (isPrinciple) {
+    score = Math.max(score, principleFloor);
+    reasons.push(`原则保底≥${principleFloor}`);
+  }
+
+  if (isDoneOnly && !isPrinciple) {
+    score = Math.min(score, doneCap);
+    reasons.push(`完成封顶≤${doneCap}`);
+  }
+
+  const clamped = Math.max(0, Math.min(100, Math.round(score)));
+  return {
+    ...block,
+    idx,
+    score: clamped,
+    reasons,
+  };
+}
+
+/**
+ * 按 blockInjection、0–100 绝对分数模型与 maxReadChars 渲染活跃台账注入正文
+ * 支持 foldDoneOnCompaction（压后/接力模式）：即便未开 blockInjection，也将 [x] 已完成与变更登记章节折叠为可恢复单行目录
+ */
+export function renderActiveForInjection(
+  activeContent,
+  settings,
+  anchoredFiles = [],
+  { projectRoot = null, foldDoneOnCompaction = false, maxCharsOverride = 0 } = {}
+) {
+  const baseMax = maxCharsOverride > 0 ? maxCharsOverride : (Number(settings?.maxReadChars) || 32000);
+  const maxReadChars = Math.max(800, baseMax);
+  const clipMax = (txt) =>
+    txt.length > maxReadChars
+      ? `${txt.slice(0, maxReadChars - 48)}\n\n> …（已按 maxReadChars=${maxReadChars} 截断，全文请调 \`ledger_read\`）`
+      : txt;
+
+  if (!settings.blockInjection && !foldDoneOnCompaction) {
+    return { mode: "full", body: clipMax(activeContent), omittedHeadings: [], scoredBlocks: [] };
+  }
+
+  const blocks = splitMarkdownBlocks(activeContent);
+  const mustScore = Number(settings.weightMustInject ?? 70);
+  const doneCap = Number(settings.weightDoneCap ?? 25);
+  const anchorNames = (anchoredFiles || []).map((f) => path.basename(String(f || "")).toLowerCase()).filter(Boolean);
+  const blockHistory = updateAndLoadBlockHistory(projectRoot, blocks, settings.blockHistoryMax || 30);
+
+  const scored = blocks.map((b, idx) => scoreLedgerBlock(b, idx, { anchorNames, blockHistory, settings }));
+  let mustBlocks;
+  if (settings.blockInjection) {
+    mustBlocks = scored.filter((b) => b.score >= mustScore);
+  } else {
+    // 压后降噪模式：保留所有活跃/未完成/原则正文，仅折叠已完成/历史与变更登记区块
+    mustBlocks = scored.filter((b) => !(b.idx > 0 && b.score <= doneCap));
+  }
+
+  // 至少保底保留最高分的一块，避免极端阈值全空
+  if (mustBlocks.length === 0 && scored.length > 0) {
+    const top = [...scored].sort((a, b) => b.score - a.score)[0];
+    mustBlocks.push(top);
+  }
+  const mustIdx = new Set(mustBlocks.map((b) => b.idx));
+  const kept = scored.filter((b) => mustIdx.has(b.idx));
+  const omitted = scored.filter((b) => !mustIdx.has(b.idx));
+
+  let toc = "";
+  if (omitted.length > 0) {
+    const label = settings.blockInjection
+      ? `共 ${omitted.length} 块低于必注阈值 ${mustScore} 分`
+      : `共 ${omitted.length} 块已完成/历史章节已折叠`;
+    const tocLines = [
+      `### 折叠区块目录（${label} · 磁盘 LEDGER.md 原文未删，按需 \`ledger_read({target:"active"})\` 或查归档恢复）`,
+      ...omitted.map(
+        (b) => `- **${b.heading}**（${b.score} 分${b.reasons.length ? ` · ${b.reasons.join("/")}` : ""}）`
+      ),
+    ];
+    toc = `\n\n${tocLines.join("\n")}`;
+  }
+
+  return {
+    mode: "blocks",
+    body: clipMax(kept.map((b) => b.text).join("\n\n") + toc),
+    omittedHeadings: omitted.map((b) => b.heading),
+    scoredBlocks: scored.map((b) => ({ heading: b.heading, score: b.score, included: mustIdx.has(b.idx), reasons: b.reasons })),
+  };
+}
+
+/** 渲染双层分流清单（短期焦点 + 长期底线约束，带时间戳与年龄） */
+export function renderDualKeepSection(conversationId, nowMs = Date.now()) {
+  const detailed = getTriageKeepDetailed(conversationId, { nowMs });
+  if (detailed.all.length === 0) return "";
+  const lines = ["### 分流保留清单（keep · 短期焦点 2 周期/6h 自动归入 _stash 可恢复；长期约束永久生效）"];
+  if (detailed.shortItems.length > 0) {
+    lines.push("- **短期焦点**：");
+    for (const k of detailed.shortItems) {
+      lines.push(`  - [${k.time}${k.age ? ` · ${k.age}` : ""}] ${k.text}`);
+    }
+  }
+  if (detailed.longItems.length > 0) {
+    lines.push("- **长期约束 / 底线**：");
+    for (const k of detailed.longItems) {
+      lines.push(`  - [长期 · ${k.time}] ${k.text}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+/**
+ * 按平台判断当前是否应启用压后末尾焦点保护工具箱（tail-focus）
+ * - settings.enableTailFocus === "on" | true  -> 强制开
+ * - settings.enableTailFocus === "off" | false -> 强制关
+ * - "auto"（默认）：dsh 默认关闭；antigravity / codex / opencode / pi 等黑盒/外部压缩平台默认开启
+ */
+export function shouldUseTailFocus(settings, platform = null) {
+  const mode = settings?.enableTailFocus ?? "auto";
+  if (mode === true || mode === "on") return true;
+  if (mode === false || mode === "off") return false;
+  const p = String(platform || "").trim().toLowerCase();
+  if (p === "dsh") return false;
+  return true;
+}
+
+/**
+ * 统一压缩后 / 外部接力高保真上下文组装器（支持按平台开关 tail-focus，严格可逆）
+ * 供 buildPreInvocationInjection(justCompacted) 与 external-compactor.js 共用，绝不重复造轮子。
+ */
+export function assemblePostCompactionContext({
+  projectRoot,
+  conversationId,
+  revision = 1,
+  settings,
+  platform = null,
+  budgetChars = 14000,
+  transcriptPath = null,
+  activeContent = "",
+  shadowedText = "",
+  touchedFiles = [],
+  justCompacted = true,
+  headerText = null,
+  extraZoneASection = "",
+  extraZoneBSection = "",
+  nowMs = Date.now(),
+} = {}) {
+  const totalBudget = Math.max(2500, Number(budgetChars) || 14000);
+  const useTailFocus = shouldUseTailFocus(settings, platform);
+  const tailReserveBudget = useTailFocus ? Math.floor(totalBudget * TAIL_BUDGET_RATIO) : Math.floor(totalBudget * 0.25);
+
+  const cycle = loadCycleState(conversationId);
+  const tailFocus = useTailFocus
+    ? extractCycleTailFocus(transcriptPath, {
+        justCompacted,
+        nowMs,
+        touchedFiles,
+      })
+    : { latestActivityMs: 0, items: [], hasTail: false };
+
+  // ── Zone A：末尾 16% 尾段焦点（按平台可选） + D177 四问不打断 + 分流清单 ──
+  const header = headerText || `【项目台账 · 压缩后高保真重注（rev ${revision} · 预算上限 ${totalBudget} 字符）】`;
+  const fourQ = useTailFocus ? renderPostCompactionFourQuestions({ isSessionStart: false }) : "";
+  const keepText = renderDualKeepSection(conversationId, nowMs);
+  const fixedMetaChars = header.length + fourQ.length + keepText.length + (extraZoneASection ? extraZoneASection.length : 0) + 40;
+  const tailFocusBudget = Math.max(1200, tailReserveBudget - fixedMetaChars);
+  const tailFocusText = useTailFocus ? renderTailFocusSection(tailFocus, { maxChars: tailFocusBudget }) : "";
+
+  const zoneAParts = [header, fourQ, extraZoneASection, tailFocusText, keepText].filter(Boolean);
+  let zoneAText = zoneAParts.join("\n\n");
+  if (useTailFocus && zoneAText.length > tailReserveBudget && tailFocusText.length > 900) {
+    const shrunkFocus = renderTailFocusSection(tailFocus, {
+      maxChars: Math.max(700, tailReserveBudget - fixedMetaChars),
+    });
+    zoneAText = [header, fourQ, extraZoneASection, shrunkFocus, keepText].filter(Boolean).join("\n\n");
+  }
+
+  // Footer（D208 设置快照永久置底保留，不随 Zone B 裁剪丢失）
+  const footerText = settings?.injectSettingsSnapshot
+    ? `> ⚙️ 当前生效设置（优先级：${settings.settingPrecedence}）：行数上限 ${settings.maxActiveLines} · 区块注入 ${settings.blockInjection ? "开" : "关"} · 警戒水位 ${Math.round((settings.highFidelityCompactRatio || 0.9) * 100)}% · Stop强追回 ${settings.stopRecoveryGate ? "开" : "关"}`
+    : "";
+
+  // ── Zone B：剩余 ~52% 预算动态弹性分配（横幅告警 / L1 / 被压段 / 降噪台账 / 胶囊） ──
+  const l1LatestMs = getLatestActivityTimestampMs(projectRoot);
+  const latestActivityMs = Math.max(tailFocus.latestActivityMs || 0, l1LatestMs || 0);
+  const staleCheck = detectStaleLedgerBanners(activeContent, { latestActivityMs, nowMs });
+  const staleAlertSection = staleCheck.hasConflict
+    ? `> ⚠️ **台账陈旧横幅冲突告警（只读提醒，严禁擅改正文）**：\n${staleCheck.warnings.map((w) => `> - ${w.message}`).join("\n")}`
+    : "";
+
+  const recentWork = settings?.injectRecentWorkOnCompact
+    ? renderRecentWorkSection(projectRoot, settings.recentWorkMaxItems)
+    : "";
+
+  const reserveForFooter = footerText ? footerText.length + 4 : 0;
+  let remaining = Math.max(400, totalBudget - zoneAText.length - reserveForFooter);
+  const zoneBParts = [];
+
+  const pushBounded = (part) => {
+    if (!part) return;
+    if (part.length <= remaining) {
+      zoneBParts.push(part);
+      remaining -= part.length + 2;
+    } else if (remaining > 200) {
+      zoneBParts.push(part.slice(0, remaining - 32) + "\n…（余部见对应原文）");
+      remaining = 0;
+    }
+  };
+
+  pushBounded(staleAlertSection);
+  pushBounded(recentWork);
+  pushBounded(shadowedText);
+  if (extraZoneBSection) pushBounded(extraZoneBSection);
+
+  // 为高保真胶囊提前留出至少 30% 的剩余 Zone B 空间，防止 LEDGER 占满把胶囊挤没
+  const capsuleMinHold = settings?.highFidelityCompact ? Math.min(1800, Math.floor(remaining * 0.35)) : 0;
+  const activeBudget = Math.max(600, remaining - capsuleMinHold);
+  if (activeContent && remaining > 300) {
+    const activeRendered = renderActiveForInjection(activeContent, settings, touchedFiles, {
+      projectRoot,
+      foldDoneOnCompaction: true,
+      maxCharsOverride: activeBudget,
+    });
+    pushBounded(activeRendered.body);
+  }
+
+  if (settings?.highFidelityCompact && remaining > 250) {
+    const capsuleText = renderCapsuleText(
+      conversationId,
+      { ...settings, capsuleMaxChars: Math.min(settings.capsuleMaxChars || 4000, remaining) },
+      { nowMs, cycleCutoffMs: cycle.lastCompactCycleAt || 0 }
+    );
+    pushBounded(capsuleText);
+  }
+
+  let merged = [zoneAText, ...zoneBParts, footerText].filter(Boolean).join("\n\n");
+  if (merged.length > totalBudget) {
+    const maxNoFooter = Math.max(600, totalBudget - reserveForFooter - 60);
+    const bodyWithoutFooter = [zoneAText, ...zoneBParts].filter(Boolean).join("\n\n");
+    const clippedBody =
+      bodyWithoutFooter.slice(0, maxNoFooter) +
+      "\n\n> …（已按当前窗口预算硬顶截断；末尾 16% 黄金焦点已保底保留，完整细节请用 `ledger_read` 或 `ledger_recall`）";
+    merged = [clippedBody, footerText].filter(Boolean).join("\n\n");
+  }
+
+  return {
+    text: merged,
+    tailFocus,
+    staleCheck,
+    zoneAChars: zoneAText.length,
+    tailReserveBudget,
+  };
+}
+
+/** 渲染记忆面地图与阅读顺序（主动推送，治“查到一份就停手”） */
+function renderMemoryMap(projectRoot, status, settings) {
+  const exts = settings.enableExtensions && settings.injectExtensionSummary
+    ? listExtensions(projectRoot).filter((e) => e.injectSummary || e.inject)
+    : [];
+
+  const lines = [
+    "### 记忆面地图与阅读顺序",
+    `- **项目**：\`${path.basename(projectRoot)}\`（V${status.protocolVersion} · rev ${status.revision} · 活跃台账 ${status.activeLines}/${status.maxActiveLines} 行）`,
+    `- **卡片库**：决策卡 \`decisions/\`（${status.counts.decisions}）· 目标树 \`goals/\`（${status.counts.goals}）· 经验教训 \`lessons/\`（${status.counts.lessons}）· 交接单 \`_handoff/\`（${status.counts.handoffs}）`,
+    `- **检索入口**：先 \`ledger_search\` 搜全记忆面，再 \`ledger_read\` 读原文；回查被压掉的逐字历史用 \`ledger_recall\`（先 \`mode:"index"\` 再 \`mode:"events"\`）。`,
+  ];
+  if (exts.length > 0) {
+    lines.push(`- **已挂载扩展记忆**：${exts.map((e) => `\`${e.id}\`(${e.mode})`).join(" · ")}`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * 构建 SessionStart 注入文本（新会话开局即推）
+ */
+export function buildSessionStartInjection({ conversationId, cwd, workspacePaths = [] }) {
+  const resolved = resolveProjectRoot({ cwd: cwd || workspacePaths[0], conversationId });
+  const manifest = readManifest(resolved.projectRoot);
+
+  if (!manifest) {
+    const subs = discoverSubprojects(resolved.projectRoot);
+    if (subs.length > 0) {
+      return [
+        "【项目台账 · 总工作区未锁定】",
+        `当前工作目录 \`${resolved.projectRoot}\` 本身未建立台账，但检测到以下已建台账的子项目：`,
+        ...subs.map((s) => `- \`${s.name}\`（\`${s.path}\`）`),
+        "请在首轮回复前先向使用者确认：要锁定到哪个子项目（调用 `ledger_lock`）、初始化当前目录（`ledger_init`），还是仅为一次性排查（`ledger_note`）。",
+      ].join("\n");
+    }
+    return [
+      "【项目台账 · 尚未初始化】",
+      `当前目录 \`${resolved.projectRoot}\` 尚未建立项目台账。`,
+      "若使用者准备在此长期推进项目，请先向使用者确认是否调用 `ledger_init` 建立 V3 台账（插件不会擅自创建）；若仅为一次性排查，可用 `ledger_note`。",
+    ].join("\n");
+  }
+
+  const status = getProjectStatus(resolved.projectRoot, conversationId);
+  const settings = resolveEffectiveSettings(manifest);
+  const activeDoc = readCoreDocument(resolved.projectRoot, "active");
+  const injectedActive = renderActiveForInjection(activeDoc.content, settings, [], { projectRoot: resolved.projectRoot });
+  const sections = [
+    `【项目台账 · 开局注入（${path.basename(resolved.projectRoot)} · rev ${status.revision}）】`,
+    injectedActive.body,
+  ];
+
+  if (settings.injectMemoryMap) {
+    sections.push(renderMemoryMap(resolved.projectRoot, status, settings));
+  }
+  if (settings.fileAnchor) {
+    const surfaceMap = renderSurfaceMap(resolved.projectRoot, { limit: 8 });
+    if (surfaceMap) sections.push(surfaceMap);
+  }
+  if (settings.injectGoalsSummary && status.counts.goals > 0) {
+    const gt = renderGoalTree(resolved.projectRoot);
+    sections.push(`### 目标树摘要\n${gt.markdown}`);
+  }
+  const handoff = getLatestHandoff(resolved.projectRoot);
+  if (handoff) {
+    sections.push(`### 最新交接单指针\n- 文件：\`${handoff.relPath}\`（如需全文请用 \`ledger_read\`）`);
+  }
+  if (settings.injectRecentWorkOnCompact) {
+    const recent = renderRecentWorkSection(resolved.projectRoot, settings.recentWorkMaxItems);
+    if (recent) sections.push(recent);
+  }
+  const shadowedOnStart = renderShadowedIndex(conversationId, {
+    maxShown: settings.shadowedIndexMax || 12,
+  });
+  if (shadowedOnStart) sections.push(shadowedOnStart);
+
+  // G6：首轮未启用能力与 V2 升级温和引导（尊重 protocolDeclined 永久静默）
+  const capPrompt = renderUnenabledCapabilitiesAndUpgrade(resolved.projectRoot, manifest);
+  if (capPrompt) sections.push(capPrompt);
+
+  // 台账陈旧状态横幅只读冲突告警 + 长间隔/续接开局轻量焦点校准（不打断工作）
+  const nowMs = Date.now();
+  const l1LatestMs = getLatestActivityTimestampMs(resolved.projectRoot);
+  const capTsMs = (() => {
+    const u = loadCapsule(conversationId)?.updatedAt;
+    const ms = u ? Date.parse(String(u).replace(" ", "T")) : 0;
+    return Number.isFinite(ms) ? ms : 0;
+  })();
+  const latestRefMs = Math.max(l1LatestMs, capTsMs);
+  const staleCheck = detectStaleLedgerBanners(activeDoc.content, { latestActivityMs: latestRefMs, nowMs });
+  if (staleCheck.hasConflict) {
+    sections.push(
+      `> ⚠️ **台账陈旧横幅冲突告警（只读提醒，严禁擅改正文）**：\n${staleCheck.warnings.map((w) => `> - ${w.message}`).join("\n")}`
+    );
+  }
+  const hasGap = latestRefMs > 0 && nowMs - latestRefMs > 2 * 3600 * 1000;
+  if (handoff || shadowedOnStart || hasGap) {
+    const gapDesc = handoff
+      ? `最新交接单 ${handoff.fileName}`
+      : hasGap
+        ? `距上次活跃已过去 ${formatTimeAgo(latestRefMs, nowMs)}`
+        : "已有历史被压段记录";
+    sections.push(renderPostCompactionFourQuestions({ isSessionStart: true, gapDesc }));
+  }
+
+  if (settings.injectSettingsSnapshot) {
+    sections.push(
+      `> ⚙️ 当前生效设置（优先级：${settings.settingPrecedence}）：行数上限 ${settings.maxActiveLines} · 区块注入 ${settings.blockInjection ? `开（阈值 ${settings.weightMustInject}）` : "关"} · 警戒水位 ${Math.round((settings.highFidelityCompactRatio || 0.9) * 100)}% · 尾置回查 ${settings.epilogueHook ? "开" : "关"} · Stop强追回 ${settings.stopRecoveryGate ? "开" : "关"}`
+    );
+  }
+
+  const fullText = sections.join("\n\n");
+  const st = loadSessionState(conversationId);
+  st.lastInjectedHash = fnv1a(activeDoc.content);
+  st.lastRevision = status.revision;
+  st.lastBroadcastSeq = getSettingsBroadcast().seq || 0;
+  saveSessionState(conversationId, st);
+
+  return fullText;
+}
+
+/**
+ * 构建 PreInvocation 增量注入文本（常态返回 null 保护 Prompt 缓存；仅变更/回执/欠账/水位/压缩时注入）
+ */
+export function buildPreInvocationInjection({
+  conversationId,
+  cwd,
+  workspacePaths = [],
+  transcriptPath = null,
+  platform = null,
+  outMeta = null,
+}) {
+  const resolved = resolveProjectRoot({ cwd: cwd || workspacePaths[0], conversationId, platform });
+  const manifest = readManifest(resolved.projectRoot);
+  if (!manifest) return null;
+
+  const status = getProjectStatus(resolved.projectRoot, conversationId);
+  const settings = resolveEffectiveSettings(manifest);
+  const st = loadSessionState(conversationId);
+  const activeDoc = readCoreDocument(resolved.projectRoot, "active");
+  const curHash = fnv1a(activeDoc.content);
+
+  const pieces = [];
+
+  // 1. 双重压缩感知（支持单会话多次压缩）：① compactCount 递增 ② 真实 activeContextTokens 骤降 ≥ 45%
+  const pressure = estimateTranscriptPressure(transcriptPath, settings.estimatedContextChars, {
+    compactionLimitTokens: settings.compactionLimitTokens || null,
+  });
+  const curCompactCount = pressure.compactCount || 0;
+  const prevCompactCount = st.lastCompactCount || 0;
+  const curTokens = pressure.mode === "tokens" ? (pressure.activeContextTokens || 0) : 0;
+  const prevTokens = st.lastObservedTokens || 0;
+  const tokenDropDetected = prevTokens >= 100000 && curTokens > 0 && curTokens <= prevTokens * 0.55;
+  const justCompacted =
+    pressure.available &&
+    (curCompactCount > prevCompactCount ||
+      tokenDropDetected ||
+      (pressure.compactDetected && !st.lastCompactDetected && prevCompactCount === 0));
+
+  if (outMeta && typeof outMeta === "object") {
+    outMeta.justCompacted = Boolean(justCompacted);
+  }
+  if (curTokens > 0) st.lastObservedTokens = curTokens;
+
+  if (justCompacted) {
+    st.lastCompactDetected = true;
+    st.lastCompactCount = Math.max(curCompactCount, prevCompactCount + 1);
+    st.firedPressureTiers = [];
+
+    const compactSource =
+      pressure.lastCompactKind === "manual"
+        ? "manual:slash-compact"
+        : tokenDropDetected
+          ? "auto:token-drop"
+          : "auto:official-captured";
+    const compactOutcome = runHighFidelityCompaction({
+      projectRoot: resolved.projectRoot,
+      conversationId,
+      source: compactSource,
+      transcriptPath,
+      previousTokens: prevTokens,
+    });
+
+    const limitTok = pressure.compactionLimitTokens || 256000;
+    const budgetChars =
+      settings.reinjectMaxChars > 0
+        ? settings.reinjectMaxChars
+        : limitTok <= 300000
+          ? 6000
+          : limitTok <= 600000
+            ? 10000
+            : 14000;
+
+    const shadowedText =
+      compactOutcome?.shadowedMarkdown ||
+      renderShadowedIndex(conversationId, { transcriptPath, maxShown: settings.shadowedIndexMax || 12 });
+
+    const effectiveSettings = limitTok <= 300000 ? { ...settings, blockInjection: true } : settings;
+    const assembled = assemblePostCompactionContext({
+      projectRoot: resolved.projectRoot,
+      conversationId,
+      revision: status.revision,
+      settings: effectiveSettings,
+      platform,
+      budgetChars,
+      transcriptPath,
+      activeContent: activeDoc.content,
+      shadowedText,
+      touchedFiles: st.touchedFilesThisTurn,
+      justCompacted: true,
+    });
+
+    pieces.push(assembled.text);
+    st.lastInjectedHash = curHash;
+    st.lastRevision = status.revision;
+  } else if (st.lastInjectedHash !== curHash || st.lastRevision !== status.revision) {
+    const selfWritten =
+      Boolean(conversationId) &&
+      manifest.lastWriterConversationId &&
+      manifest.lastWriterConversationId === conversationId &&
+      st.lastRevision !== null;
+
+    if (selfWritten) {
+      const compactShadow = renderShadowedIndex(conversationId, { compact: true });
+      pieces.push(
+        `【项目台账 · 短版同步（rev ${st.lastRevision} → ${status.revision}）】本轮变更由当前会话刚写入，正文已略去以节省上下文（复核请用 \`ledger_read\`）。` +
+        (compactShadow ? `\n${compactShadow}` : "")
+      );
+    } else {
+      pieces.push(`【项目台账 · 变更同步（rev ${st.lastRevision ?? "?"} → ${status.revision}）】`);
+      pieces.push(
+        renderActiveForInjection(activeDoc.content, settings, st.touchedFilesThisTurn, {
+          projectRoot: resolved.projectRoot,
+        }).body
+      );
+    }
+    st.lastInjectedHash = curHash;
+    st.lastRevision = status.revision;
+  }
+
+  // 2b. 设置广播同步
+  const broadcast = getSettingsBroadcast();
+  if ((broadcast.seq || 0) > (st.lastBroadcastSeq || 0)) {
+    const diffSummary =
+      Array.isArray(broadcast.changes) && broadcast.changes.length > 0
+        ? broadcast.changes.map((c) => `${c.label}: ${c.from} → ${c.to}`).join("；")
+        : "使用者主动推送了最新面板配置";
+    pieces.push(
+      `> ⚙️ **设置已更新（广播 #${broadcast.seq}）**：${diffSummary}。当前生效：行数上限 ${settings.maxActiveLines} · 区块注入 ${settings.blockInjection ? "开" : "关"} · 压缩线 ${settings.compactionLimitTokens || "自动"} · Stop强追回 ${settings.stopRecoveryGate ? "开" : "关"}。`
+    );
+    st.lastBroadcastSeq = broadcast.seq;
+  }
+
+  // 3. 水位档位提醒（消费 pressureTiers + highFidelityCompactRatio + nudgeMinRatio）
+  const nudgeMin = Number(settings.nudgeMinRatio ?? 0.15);
+  if (pressure.available && settings.autoCompact && pressure.ratio >= nudgeMin) {
+    const srcLabel =
+      pressure.compactionLimitSource === "configured"
+        ? "面板配置"
+        : pressure.compactionLimitSource === "patch-manifest"
+          ? "补丁清单"
+          : pressure.compactionLimitSource === "measured-checkpoint"
+            ? "实测压缩线"
+            : "窗口基线";
+    const detail =
+      pressure.mode === "tokens"
+        ? `上下文水位已达 **${pressure.percent}%**（${pressure.activeContextTokens.toLocaleString()} / ${pressure.compactionLimitTokens.toLocaleString()} tokens [${srcLabel}]，模型 \`${pressure.model || "unknown"}\`，缓存命中 ${pressure.cacheHitPercent}%）`
+        : `上下文估算水位已达 **${pressure.percent}%**`;
+
+    const highRatio = Number(settings.highFidelityCompactRatio || 0.9);
+    const tierValues = normalizePressureTiers(settings.pressureTiers, [0.3, 0.5, highRatio]);
+    const highTierVal = Math.max(highRatio, tierValues[tierValues.length - 1] || highRatio);
+    const gateCheck = evaluateCompactionGate(conversationId, settings);
+
+    let preSolidifyNote = "";
+    const highTierId = `tier-${Math.round(highTierVal * 100)}`;
+    if (pressure.ratio >= highTierVal && !st.firedPressureTiers.includes(highTierId) && settings.highFidelityCompact) {
+      const preRes = runHighFidelityCompaction({
+        projectRoot: resolved.projectRoot,
+        conversationId,
+        source: "auto:90%",
+        transcriptPath,
+      });
+      if (preRes?.capsuleArtifact?.ok) {
+        preSolidifyNote = `（保险逐字胶囊已提前落盘：\`${preRes.capsuleArtifact.capRelFromProj}\`）`;
+      }
+    }
+
+    const missingHint = gateCheck.missing.length > 0
+      ? `本周期尚缺：${gateCheck.missing.join(" + ")}。`
+      : "本周期落盘与分流已齐备。";
+
+    // 从高到低构造档位（保证高档优先触发并抑制所有更低档）
+    const descValues = Array.from(new Set([...tierValues, highTierVal])).sort((a, b) => b - a);
+    const tiers = descValues.map((val, idx) => {
+      const pct = Math.round(val * 100);
+      const id = `tier-${pct}`;
+      const isHighest = idx === 0;
+      const msg = isHighest
+        ? `${detail}（≥ ${pct}%）：临近官方压缩线，${missingHint}请优先完成 \`ledger_write\` + \`ledger_log_write\` + \`ledger_triage\` 落盘${preSolidifyNote}；无需提前手动压缩，官方自动压缩后插件将按当前窗口预算自动重注核心记忆与被压段路标。`
+        : val >= 0.5
+          ? `${detail}（≥ ${pct}%）：建议本回合顺手整理台账进展并执行一次 \`ledger_triage\` 分流。`
+          : `${detail}（≥ ${pct}%）：可顺手将阶段结论固化进台账或决策卡。`;
+      return { id, ratio: val, msg };
+    });
+
+    for (let i = 0; i < tiers.length; i++) {
+      const t = tiers[i];
+      if (pressure.ratio >= t.ratio && !st.firedPressureTiers.includes(t.id)) {
+        for (let j = i; j < tiers.length; j++) {
+          if (!st.firedPressureTiers.includes(tiers[j].id)) {
+            st.firedPressureTiers.push(tiers[j].id);
+          }
+        }
+        pieces.push(`> ⚠️ **水位提醒**：${t.msg}`);
+        break;
+      }
+    }
+  }
+
+  // 4. 上回合欠账提醒（turnEndPull > 0 开启）
+  if (Number(settings.turnEndPull) > 0 && st.turnOwed && st.touchedFilesThisTurn.length > 0) {
+    pieces.push(
+      `> 📝 **台账欠账提醒**：上一回合修改了 ${st.touchedFilesThisTurn.length} 个文件但尚未落盘台账/分流，本回合请记得同步 \`ledger_write\` 与 \`ledger_log_write\`。`
+    );
+    st.turnOwed = false;
+  }
+
+  // 5. 变更回执无条件追加（取完即清）
+  if (st.pendingReceipts.length > 0) {
+    pieces.push(`> ✅ **台账变更回执**：\n${st.pendingReceipts.map((r) => `> - ${r}`).join("\n")}`);
+    st.pendingReceipts = [];
+  }
+
+  saveSessionState(conversationId, st);
+  return pieces.length > 0 ? pieces.join("\n\n") : null;
+}

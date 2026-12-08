@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>记忆枢纽 · Ledger Core</title>
+  <link rel="stylesheet" href="/fluent.css" />
+  <link rel="stylesheet" href="/styles.css" />
+  <script>
+    window.__LEDGER_DAEMON_TOKEN__ = /*__LEDGER_DAEMON_TOKEN_VALUE__*/;
+  </script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 持久左侧导航栏（桌面端永不折叠进汉堡菜单） -->
+    <aside class="sidebar" aria-label="主导航">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">枢</div>
+        <div class="brand-text">
+          <div class="brand-title">记忆枢纽</div>
+          <div class="brand-sub" id="daemonVersion">Ledger Core · v3.0.0</div>
+        </div>
+      </div>
+
+      <button class="cmd-trigger" id="btnOpenPalette" title="打开命令面板 (Ctrl+K)">
+        <span>快速跳转 / 命令...</span>
+        <kbd>Ctrl+K</kbd>
+      </button>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-tab="plugins">
+          <span class="nav-icon">◫</span><span>平台与服务总览</span>
+        </button>
+        <button class="nav-item" data-tab="board">
+          <span class="nav-icon">▤</span><span>全局项目台账看板</span>
+        </button>
+        <button class="nav-item" data-tab="history">
+          <span class="nav-icon">◷</span><span>只读回溯与原则防线</span>
+        </button>
+        <button class="nav-item" data-tab="audit">
+          <span class="nav-icon">⚡</span><span>工具使用流水审计</span>
+        </button>
+        <button class="nav-item" data-tab="settings">
+          <span class="nav-icon">⚙</span><span>平台独立配置</span>
+        </button>
+        <button class="nav-item" data-tab="ecosystem">
+          <span class="nav-icon">◈</span><span>检查更新与生态中心</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-row">
+          <span class="status-dot" id="daemonDot"></span>
+          <span id="daemonStatusText">连接独立 Daemon...</span>
+        </div>
+        <div class="daemon-endpoint" id="daemonEndpointMeta">127.0.0.1</div>
+        <div class="footer-note">纯独立控制台：关闭窗口绝不影响后台各平台插件运行</div>
+      </div>
+    </aside>
+
+    <!-- 右侧主工作区 -->
+    <main class="main-area">
+      <header class="topbar">
+        <div class="project-picker-wrap">
+          <label class="field-label" for="projectSelect">当前项目</label>
+          <select id="projectSelect" class="fluent-select"></select>
+          <span class="proto-badge" id="projectProtoBadge">-</span>
+          <button class="btn btn-brand-subtle hidden" id="btnMigrateV4">升级至 V4 中立协议</button>
+        </div>
+        <div class="topbar-actions">
+          <button class="btn" id="btnToggleTheme" title="切换浅色 / 深色主题">切换深色</button>
+          <button class="btn" id="btnRefreshAll" title="刷新全部数据">刷新</button>
+        </div>
+      </header>
+
+      <div id="toastArea" class="toast hidden" role="status" aria-live="polite"></div>
+
+      <!-- 1. 平台与服务总览 -->
+      <section class="tab-panel active" id="tab-plugins">
+        <div class="metrics-strip" id="pluginSummaryGrid"></div>
+
+        <div class="alert-bar hidden" id="preExistingBanner">
+          <div class="alert-text">
+            <strong>自动发现了早于本软件安装的本地插件</strong>
+            <span id="preExistingText"></span>
+          </div>
+          <button class="btn btn-primary" id="btnAdoptAll">一键全部纳管</button>
+        </div>
+
+        <div class="section-head">
+          <div>
+            <h2>本机 Coding Agent 平台状态与服务启停</h2>
+            <p class="muted">自动探测 DSH、Antigravity、Codex CLI、Pi 与 OpenCode；支持一键开关平台服务、查看接入信息与配置回滚。</p>
+          </div>
+          <div class="btn-group">
+            <button class="btn" id="btnRescanPlugins">重新扫描本机</button>
+          </div>
+        </div>
+        <div class="plugin-grid" id="pluginCards"></div>
+      </section>
+
+      <!-- 2. 全局项目台账看板 -->
+      <section class="tab-panel" id="tab-board">
+        <div class="board-layout">
+          <div class="pane pane-left">
+            <div class="chip-row" id="boardKindTabs">
+              <button class="chip active" data-kind="active">活跃台账</button>
+              <button class="chip" data-kind="decisions">决策卡</button>
+              <button class="chip" data-kind="journal">回合流水</button>
+              <button class="chip" data-kind="goals">目标树</button>
+              <button class="chip" data-kind="lessons">经验教训</button>
+              <button class="chip" data-kind="principles">根本原则(只读)</button>
+            </div>
+            <input type="search" id="boardSearchInput" class="fluent-input" placeholder="搜索当前类别条目 (Ctrl+F)..." />
+            <div class="item-list" id="boardItemList"></div>
+          </div>
+
+          <div class="pane pane-right">
+            <div class="editor-head">
+              <div>
+                <h3 id="editorTitle">请选择左侧记忆条目</h3>
+                <div class="muted" id="editorMeta">支持 CAS 冲突保护、热备份与双品牌指纹自动维护</div>
+              </div>
+              <div class="btn-group">
+                <button class="btn" id="btnPreviewItem">格式预览</button>
+                <button class="btn btn-primary" id="btnSaveItem" title="保存修改 (Ctrl+S)">保存 (Ctrl+S)</button>
+              </div>
+            </div>
+            <textarea id="editorTextarea" class="code-editor" placeholder="内容加载区..."></textarea>
+            <pre id="previewBox" class="mono-box hidden"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. 只读回溯与原则防线 -->
+      <section class="tab-panel" id="tab-history">
+        <div class="chip-row" id="historySubTabs">
+          <button class="chip active" data-hview="archives">归档目录</button>
+          <button class="chip" data-hview="capsules">逐字胶囊与交接</button>
+          <button class="chip" data-hview="logs">活动日志 (L0-L4)</button>
+          <button class="chip" data-hview="shadowed">被压段路标</button>
+          <button class="chip" data-hview="principles">根本原则审批防线</button>
+        </div>
+
+        <div id="historyFileArea">
+          <div id="logFilterBar" class="toolbar-row hidden">
+            <select id="logViewSelect" class="fluent-select">
+              <option value="audit">L0 台账变更审计</option>
+              <option value="milestones">L0 里程碑</option>
+              <option value="turns">L1 回合小结</option>
+              <option value="files">L2 文件流向</option>
+              <option value="tools">L3 工具流水</option>
+              <option value="users">L4 用户原话</option>
+            </select>
+            <input type="search" id="logQueryInput" class="fluent-input" placeholder="筛选日志关键字..." />
+            <button class="btn" id="btnQueryLogs">查询</button>
+          </div>
+          <div class="split-view">
+            <div class="pane item-list" id="historyList"></div>
+            <pre class="pane mono-box" id="historyViewer">点击左侧条目只读查看原件（8 MiB 安全硬顶）...</pre>
+          </div>
+        </div>
+
+        <div id="principlesArea" class="hidden">
+          <div class="surface-block">
+            <div class="section-head">
+              <div>
+                <h3>根本原则（PRINCIPLES.md）物理审批防线</h3>
+                <p class="muted">模型严禁擅自修改原则；仅限使用者本人在独立面板审批提案或开启限时授权窗口。</p>
+              </div>
+              <button class="btn btn-primary" id="btnGrantPrincipleWindow">开启 10 分钟限时授权窗口</button>
+            </div>
+            <div class="muted" id="principleWindowStatus">检测授权窗口中...</div>
+          </div>
+          <div id="principleProposalList" class="stack-list"></div>
+        </div>
+      </section>
+
+      <!-- 4. 工具使用流水审计 -->
+      <section class="tab-panel" id="tab-audit">
+        <div class="metrics-strip" id="auditSummaryGrid"></div>
+        <div class="toolbar-row">
+          <select id="auditPlatformFilter" class="fluent-select">
+            <option value="">全部平台</option>
+            <option value="dsh">DSH</option>
+            <option value="antigravity">Antigravity</option>
+            <option value="codex">Codex CLI</option>
+            <option value="pi">Pi</option>
+            <option value="opencode">OpenCode</option>
+            <option value="generic">通用 MCP</option>
+          </select>
+          <input type="search" id="auditQueryInput" class="fluent-input" placeholder="筛选工具名、摘要、项目路径或报错..." />
+          <label class="check-inline">
+            <input type="checkbox" id="auditOnlyBlocked" /> 仅看拦截/报错
+          </label>
+          <button class="btn" id="btnRefreshAudit">刷新流水</button>
+          <button class="btn" id="btnExportAuditCsv">导出 CSV</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>平台</th>
+                <th>来源</th>
+                <th>工具 / 事件</th>
+                <th>状态</th>
+                <th>摘要 / 详情</th>
+              </tr>
+            </thead>
+            <tbody id="auditTableBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 5. 平台独立配置页（点击任意平台卡片直达，各平台独立生效） -->
+      <section class="tab-panel" id="tab-settings">
+        <div class="section-head">
+          <div>
+            <div class="btn-group" style="margin-bottom:6px;">
+              <button class="btn" id="btnBackToPlatforms">← 返回平台总览</button>
+              <span class="tag tag-brand" id="settingsPlatformBadge">平台机制</span>
+            </div>
+            <h2 id="settingsPlatformTitle">平台独立配置</h2>
+            <p class="muted" id="settingsPlatformDesc">仅对当前选中平台独立生效；共有核心项默认 100% 对齐 DSH 基准。</p>
+          </div>
+          <div class="btn-group">
+            <button class="btn" id="btnResetPlatformSettings">恢复现行默认</button>
+            <button class="btn" id="btnBroadcastSettings">推送到该平台对话</button>
+            <button class="btn btn-primary" id="btnSaveSettings">保存当前平台设置 (Ctrl+S)</button>
+          </div>
+        </div>
+
+        <div class="platform-switcher" id="settingsPlatformSwitcher"></div>
+
+        <div class="toolbar-row">
+          <div class="chip-row" id="settingsPageTabs">
+            <button class="chip active" data-spage="exclusive">本平台专属 (<span id="settingsExclBadge">0</span>)</button>
+            <button class="chip" data-spage="general">常规</button>
+            <button class="chip" data-spage="injection">上下文注入与权重</button>
+            <button class="chip" data-spage="extensions">日志与胶囊</button>
+            <button class="chip" data-spage="all">全部 (<span id="settingsTotalBadge">0</span>)</button>
+          </div>
+          <input type="search" id="settingsSearchInput" class="fluent-input narrow-input" placeholder="按名称或键名筛选当前平台设置..." />
+        </div>
+        <div class="settings-grid" id="settingsForm"></div>
+      </section>
+
+      <!-- 6. 检查更新与生态中心 -->
+      <section class="tab-panel" id="tab-ecosystem">
+        <div class="section-head">
+          <div>
+            <h2>检查更新、多源下载与同系列生态</h2>
+            <p class="muted">支持国内高速镜像（npmmirror）、npm 官方源与 GitHub Releases 实时检查版本，统一管理同系列全平台产品。</p>
+          </div>
+          <div class="btn-group">
+            <select id="mirrorSelect" class="fluent-select">
+              <option value="npmmirror">插件 npm 源：国内镜像 (npmmirror 淘宝源)</option>
+              <option value="npmjs">插件 npm 源：官方源 (npmjs.org)</option>
+            </select>
+            <button class="btn btn-primary" id="btnCheckUpdates">立即检查更新</button>
+          </div>
+        </div>
+        <div class="muted" id="updateCheckedMeta" style="margin-bottom:12px;">点击右上角选择镜像源后即可在线核验最新版本。</div>
+        <div class="plugin-grid" id="ecosystemGrid"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 全局命令面板 (Ctrl+K) -->
+  <div id="paletteOverlay" class="modal-overlay hidden">
+    <div class="palette-box">
+      <input type="search" id="paletteInput" class="fluent-input" placeholder="输入命令或页面名称（例如：平台、看板、审计、设置、浅色、更新）..." />
+      <div class="item-list" id="paletteList"></div>
+    </div>
+  </div>
+
+  <!-- 通用模态框（V4 干跑预览 / MCP 接入片段） -->
+  <div id="modalOverlay" class="modal-overlay hidden">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h3 id="modalTitle">操作详情</h3>
+        <button class="btn" id="btnCloseModal">关闭 (Esc)</button>
+      </div>
+      <pre id="modalBody" class="mono-box"></pre>
+      <div class="modal-foot" id="modalFooter"></div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

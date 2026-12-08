@@ -1,0 +1,21 @@
+{
+  "name": "@ledger-memory/daemon",
+  "version": "3.0.0",
+  "type": "module",
+  "description": "Ledger Memory 本地按需自启守护进程（Streamable HTTP MCP + 标准化 Hook HTTP API + 统一 Board API + 本地插件自动发现中心 + 独立 Web 面板 + 无头 CLI + stdio 桥接器）。",
+  "main": "src/index.js",
+  "bin": {
+    "ledger-memory": "./bin/ledger-memory.mjs",
+    "ledger-daemon": "./bin/ledger-memory.mjs",
+    "ledger-stdio-bridge": "./bin/ledger-stdio-bridge.mjs"
+  },
+  "dependencies": {
+    "@ledger-memory/core": "*",
+    "@modelcontextprotocol/sdk": "^1.26.0",
+    "zod": "^3.25.0"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "license": "MIT"
+}

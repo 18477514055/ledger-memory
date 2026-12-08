@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "description": "公开面三层白名单（继承 dsh-ledger-memory D393 发布治理纪律）",
+  "include": [
+    "package.json",
+    "README.md",
+    "LICENSE",
+    ".gitignore",
+    ".publicallow.json",
+    "packages/core/package.json",
+    "packages/core/src/**",
+    "packages/daemon/package.json",
+    "packages/daemon/bin/**",
+    "packages/daemon/src/**",
+    "packages/desktop/package.json",
+    "packages/desktop/src/**",
+    "scripts/pre-push-guard.mjs",
+    "tests/**"
+  ],
+  "deny": [
+    "**/*-ledger-memory/**",
+    "**/.dsh-ledger.json",
+    "**/.ledger-memory.json",
+    "**/.env*",
+    "**/node_modules/**",
+    "**/release/**",
+    "**/*.bak",
+    "**/*.tmp-*"
+  ],
+  "contentDenyPatterns": [
+    "sk-[a-zA-Z0-9]{20,}",
+    "ghp_[a-zA-Z0-9]{20,}",
+    "Bearer\\s+[0-9a-f]{32,}"
+  ]
+}

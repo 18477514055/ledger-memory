@@ -1,0 +1,35 @@
+{
+  "name": "@ledger-memory/core",
+  "version": "3.0.0",
+  "type": "module",
+  "description": "Ledger Memory 跨平台零依赖核心引擎：V4 中立协议（100% 向下兼容 DSH V3/V2）、23 工具语义、三处双品牌指纹、D303 双份镜像、L0-L4 活动日志、逐字胶囊与两段式 recall、0-100 区块权重、6 维文件锚定、epilogue 自检与按平台可选 tail-focus。",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./protocol": "./src/protocol.js",
+    "./utils": "./src/utils.js",
+    "./fingerprint": "./src/fingerprint.js",
+    "./manifest-mirror": "./src/manifest-mirror.js",
+    "./project": "./src/project.js",
+    "./settings": "./src/settings.js",
+    "./cards": "./src/cards.js",
+    "./ledger": "./src/ledger.js",
+    "./extensions": "./src/extensions.js",
+    "./logs-capsule": "./src/logs-capsule.js",
+    "./search": "./src/search.js",
+    "./file-anchor": "./src/file-anchor.js",
+    "./epilogue": "./src/epilogue.js",
+    "./tail-focus": "./src/tail-focus.js",
+    "./compactor": "./src/compactor.js",
+    "./external-compactor": "./src/external-compactor.js",
+    "./injection": "./src/injection.js",
+    "./capabilities": "./src/capabilities.js",
+    "./board-service": "./src/board-service.js",
+    "./backup": "./src/backup.js",
+    "./memory-role-guard": "./src/memory-role-guard.js"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "license": "MIT"
+}

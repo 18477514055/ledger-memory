@@ -1,0 +1,27 @@
+{
+  "name": "ledger-memory-monorepo",
+  "version": "3.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Ledger Memory（台账记忆）跨平台统一主仓：共享零依赖 Core (@ledger-memory/core) + 本地按需自启 Daemon (@ledger-memory/daemon) + 独立 Web 看板与插件中心 + Electron 桌面管理器 + 无头 CLI。",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "start:daemon": "node packages/daemon/bin/ledger-memory.mjs start",
+    "status": "node packages/daemon/bin/ledger-memory.mjs status",
+    "discover": "node packages/daemon/bin/ledger-memory.mjs discover",
+    "start:desktop": "npm --workspace=@ledger-memory/desktop run start",
+    "test:core": "node tests/core-v4.test.mjs",
+    "test:daemon": "node tests/daemon-mcp.test.mjs",
+    "test:discovery": "node tests/plugin-discovery.test.mjs",
+    "test:probes": "node tests/mutation-probes.test.mjs",
+    "test:compat": "node tests/cross-platform-compat.test.mjs",
+    "test": "node tests/core-v4.test.mjs && node tests/daemon-mcp.test.mjs && node tests/plugin-discovery.test.mjs && node tests/mutation-probes.test.mjs && node tests/cross-platform-compat.test.mjs",
+    "guard:public": "node scripts/pre-push-guard.mjs"
+  },
+  "license": "MIT"
+}

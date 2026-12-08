@@ -1,0 +1,48 @@
+{
+  "name": "@ledger-memory/desktop",
+  "version": "3.0.0",
+  "private": true,
+  "type": "module",
+  "description": "记忆枢纽（Ledger Core）独立桌面控制台（Electron · Windows x64 / Linux）：Fluent 2 视觉、彻底解耦后台服务、全平台插件中心与全局看板。",
+  "main": "src/main.mjs",
+  "scripts": {
+    "start": "electron .",
+    "pack:win": "electron-builder --win --x64",
+    "pack:linux": "electron-builder --linux"
+  },
+  "dependencies": {
+    "@ledger-memory/core": "*",
+    "@ledger-memory/daemon": "*"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.0"
+  },
+  "build": {
+    "appId": "dev.ledger-core.app",
+    "productName": "记忆枢纽",
+    "directories": {
+      "output": "../../release"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "win": {
+      "icon": "assets/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "linux": {
+      "icon": "assets/icon.png",
+      "target": ["AppImage", "deb"],
+      "category": "Development"
+    }
+  },
+  "license": "MIT"
+}

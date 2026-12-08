@@ -1,0 +1,13 @@
+node_modules/
+dist/
+release/
+out/
+*.log
+*.tmp-*
+.DS_Store
+Thumbs.db
+# 本地开发记忆隔离与内部文档（不入公开库）
+docs/
+ledger-memory-ledger-memory/
+.ledger-memory.json
+.dsh-ledger.json
