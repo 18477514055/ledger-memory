@@ -21,7 +21,13 @@
     "test:probes": "node tests/mutation-probes.test.mjs",
     "test:compat": "node tests/cross-platform-compat.test.mjs",
     "test": "node tests/core-v4.test.mjs && node tests/daemon-mcp.test.mjs && node tests/plugin-discovery.test.mjs && node tests/mutation-probes.test.mjs && node tests/cross-platform-compat.test.mjs",
-    "guard:public": "node scripts/pre-push-guard.mjs"
+    "guard:public": "node scripts/pre-push-guard.mjs",
+    "release:adapters:dry": "node scripts/release-adapters.mjs all",
+    "release:codex": "node scripts/release-adapters.mjs codex",
+    "release:pi": "node scripts/release-adapters.mjs pi"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
   },
   "license": "MIT"
 }

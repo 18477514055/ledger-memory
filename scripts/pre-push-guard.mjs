@@ -18,7 +18,7 @@ const SENSITIVE_PATTERNS = [
   { name: "Bearer 静态令牌", re: /Bearer\s+[0-9a-f]{32,}/i },
 ];
 
-const IGNORE_DIRS = new Set([".git", "node_modules", "release", "docs", "dist"]);
+const IGNORE_DIRS = new Set([".git", "node_modules", "release", "docs", "dist", "dist-release"]);
 const SELF_REL = "scripts/pre-push-guard.mjs";
 const ALLOW_REL = ".publicallow.json";
 

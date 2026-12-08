@@ -4,17 +4,21 @@
   "include": [
     "package.json",
     "README.md",
+    "RELEASING.md",
     "LICENSE",
+    "DESIGN_SYSTEM.md",
     ".gitignore",
     ".publicallow.json",
+    "adapters/**",
     "packages/core/package.json",
     "packages/core/src/**",
     "packages/daemon/package.json",
     "packages/daemon/bin/**",
     "packages/daemon/src/**",
     "packages/desktop/package.json",
+    "packages/desktop/assets/**",
     "packages/desktop/src/**",
-    "scripts/pre-push-guard.mjs",
+    "scripts/**",
     "tests/**"
   ],
   "deny": [
