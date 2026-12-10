@@ -10,13 +10,16 @@ import { backupPluginConfig } from "../../packages/daemon/src/plugin-discovery.j
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../..");
-const piAgentDir = path.join(os.homedir(), ".pi", "agent");
+const piPkg = readJsonSafe(path.join(__dirname, "package.json"), { version: "3.0.3" });
+const piAgentDir = process.env.PI_CODING_AGENT_DIR?.trim()
+  ? path.resolve(process.env.PI_CODING_AGENT_DIR.trim())
+  : path.join(os.homedir(), ".pi", "agent");
 const extDir = path.join(piAgentDir, "extensions", "ledger-memory");
 const piCfgPath = path.join(piAgentDir, "ledger-memory.json");
 
-if (!fs.existsSync(piAgentDir)) {
-  console.error("❌ 未检测到本机 ~/.pi/agent 目录，跳过安装。");
-  process.exit(1);
+if (!fs.existsSync(piAgentDir) && !process.argv.includes("--force")) {
+  console.log(`ℹ️ 未检测到本机 Pi 目录 (${piAgentDir})，已跳过安装（强制创建请加 --force）。`);
+  process.exit(0);
 }
 
 const bk = backupPluginConfig("pi", [piCfgPath, path.join(extDir, "index.ts")]);
@@ -27,7 +30,7 @@ const srcTs = fs.readFileSync(path.join(__dirname, "index.ts"), "utf8").replace(
 writeFileAtomic(path.join(extDir, "index.ts"), srcTs);
 writeJsonAtomic(path.join(extDir, "manifest.json"), {
   name: "pi-ledger-memory",
-  version: "3.0.0",
+  version: piPkg.version,
   protocolV4: true,
   daemonBridge: true,
   coreEntry,
@@ -37,7 +40,7 @@ writeJsonAtomic(path.join(extDir, "manifest.json"), {
 const prevCfg = readJsonSafe(piCfgPath, {});
 writeJsonAtomic(piCfgPath, {
   enabled: prevCfg.enabled !== false,
-  version: "3.0.0",
+  version: piPkg.version,
   updatedAt: formatLocalTime(new Date(), true),
 });
 

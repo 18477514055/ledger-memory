@@ -118,7 +118,7 @@ GUI 上那句"已截断"是**客户端预览的显示折行**，模型拿到的�
 按需拉起，监听 `127.0.0.1`；端口冲突自动递增；运行时状态落 `~/.ledger-memory/daemon.json`（`LEDGER_MEMORY_HOME` 可重定向）。
 
 **安全三条**（都有端到端测试守着）：
-1. `/mcp` 之外的全部 `/api/*` **强校验 Bearer Token**（防本机其他进程/网页 CSRF）；
+1. `/health` 与静态页面之外的全部 `/mcp` 与 `/api/*` 路由均**强校验 Bearer Token（或同源 `HttpOnly; SameSite=Strict` Cookie）**，并校验 `Host` 与 `Origin` 头（非法跨源返回 `403`）；`ledger-stdio-bridge` 会自动从 `~/.ledger-memory/daemon.json`（权限 `0600`）读取 Token 注入；
 2. **Host 头校验**（防 DNS Rebinding）；
 3. 对宿主私有配置（如 DSH 的 `cordis.patch.yml`）**只读解析，绝不擅自改写**。
 

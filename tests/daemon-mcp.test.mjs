@@ -70,13 +70,12 @@ try {
   });
   assert.equal(badHostStatus, 403, "非法 Host 头必须返回 403");
 
-  // 4. Web UI 静态页令牌防泄露校验
+  // 4. Web UI 静态页令牌防泄露与 HttpOnly Cookie 换发校验
   const uiNoTok = await localHttpRequest({ port: daemon.port, urlPath: "/" });
   assert.equal(uiNoTok.status, 200);
-  assert.ok(!uiNoTok.text.includes(daemon.token), "未携带合法 token 访问 / 时不得注入 token");
+  assert.ok(!uiNoTok.text.includes(daemon.token), "访问 / 静态 HTML 绝不得内联裸露 token");
   const uiWithTok = await localHttpRequest({ port: daemon.port, urlPath: `/?token=${daemon.token}` });
-  assert.equal(uiWithTok.status, 200);
-  assert.ok(uiWithTok.text.includes(daemon.token), "携带合法 token 时应注入给桌面/受信任页面");
+  assert.equal(uiWithTok.status, 302, "携带合法 /?token=... 应换发 HttpOnly Cookie 并 302 清除地址栏明文");
 
   // 5. 官方 Streamable HTTP MCP 客户端端到端握手 + 工具真调
   const mcpClient = new Client({ name: "test-streamable-client", version: "1.0.0" });
@@ -156,13 +155,14 @@ try {
   });
   await stdioClient.connect(stdioTransport);
   const stdioTools = await stdioClient.listTools();
-  assert.ok(stdioTools.tools.length >= 41);
+  assert.equal(stdioTools.tools.length, 23, `纯终端 Stdio 桥接器默认应暴露 23 个标准模型工具，实际 ${stdioTools.tools.length}`);
+  assert.ok(!stdioTools.tools.some((t) => t.name === "app_principles_decide"));
   const stRes = await stdioClient.callTool({ name: "ledger_status", arguments: { projectRoot: tmpProj } });
   assert.ok(!stRes.isError);
   assert.equal(stRes.structuredContent.protocolVersion, 4);
   await stdioClient.close();
 
-  console.log("✅ [PASS] daemon-mcp.test.mjs 全绿通过（自动顺延端口/Bearer Token/Host防护/Streamable HTTP MCP 41工具/Hook API/Stdio桥接器）");
+  console.log("✅ [PASS] daemon-mcp.test.mjs 全绿通过（自动顺延端口/Bearer+Cookie/Host+Origin防护/Streamable HTTP MCP 41工具/Stdio 23标准工具/Hook API）");
 } finally {
   if (daemon) await daemon.stop();
   blocker.close();

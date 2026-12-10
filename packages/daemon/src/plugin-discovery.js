@@ -18,6 +18,8 @@ import os from "node:os";
 import {
   formatLocalTime,
   getLedgerMemoryHome,
+  getPluginBackupRoot,
+  getRuntimeRoot,
   readJsonSafe,
   readTextSafe,
   resolveRealSafe,
@@ -97,7 +99,7 @@ function managedPluginsPath() {
 }
 
 function backupsRootPath() {
-  return path.join(getLedgerMemoryHome(), "plugin-backups");
+  return getPluginBackupRoot();
 }
 
 export function loadManagedPlugins() {
@@ -259,21 +261,28 @@ export function discoverAntigravityPlugin({ homeDir = os.homedir(), agyPluginsDi
 
 /** 探测 Codex CLI / Pi Coding Agent / OpenCode 的安装与启停状态（全只读） */
 export function discoverUpcomingHosts({ homeDir = os.homedir() } = {}) {
-  // 1. Codex CLI (~/.codex)
-  const codexDir = path.join(homeDir, ".codex");
+  // 1. Codex CLI（尊重 CODEX_HOME，默认 ~/.codex）
+  const codexDir =
+    process.env.CODEX_HOME && process.env.CODEX_HOME.trim()
+      ? path.resolve(process.env.CODEX_HOME.trim())
+      : path.join(homeDir, ".codex");
   const codexCfgPath = path.join(codexDir, "config.toml");
   const codexHooksPath = path.join(codexDir, "hooks.json");
   const codexSkillPath = path.join(codexDir, "skills", "ledger-memory", "SKILL.md");
+  const codexRuntimeMeta = readJsonSafe(path.join(getRuntimeRoot("codex"), "manifest.json"), null);
   const codexCfg = readTextSafe(codexCfgPath) || "";
   const codexHooks = readJsonSafe(codexHooksPath, null);
-  const codexHasMcp = /\[mcp_servers\.ledger_memory\]/.test(codexCfg) || codexCfg.includes("ledger-stdio-bridge");
+  const codexHasMcp = /\[mcp_servers\.ledger_memory\]/.test(codexCfg) || codexCfg.includes("ledger-stdio-bridge") || codexCfg.includes("mcp-bridge.mjs");
   const codexHasHooks = Boolean(codexHooks?.hooks && JSON.stringify(codexHooks).includes("ledger"));
   const codexInstalled = codexHasMcp || codexHasHooks;
   const codexDisabledInToml = /\[mcp_servers\.ledger_memory\][\s\S]*?enabled\s*=\s*false/.test(codexCfg);
 
-  // 2. Pi Coding Agent (~/.pi/agent)
-  const piDir = path.join(homeDir, ".pi");
-  const piAgentDir = path.join(piDir, "agent");
+  // 2. Pi Coding Agent（尊重 PI_CODING_AGENT_DIR，默认 ~/.pi/agent）
+  const piAgentDir =
+    process.env.PI_CODING_AGENT_DIR && process.env.PI_CODING_AGENT_DIR.trim()
+      ? path.resolve(process.env.PI_CODING_AGENT_DIR.trim())
+      : path.join(homeDir, ".pi", "agent");
+  const piDir = path.dirname(piAgentDir);
   const piExtDir = path.join(piAgentDir, "extensions", "ledger-memory");
   const piExtEntry = path.join(piExtDir, "index.ts");
   const piMeta = readJsonSafe(path.join(piExtDir, "manifest.json"), null);
@@ -293,7 +302,7 @@ export function discoverUpcomingHosts({ homeDir = os.homedir() } = {}) {
       hostDetected: fs.existsSync(codexDir),
       hostPath: codexDir,
       installed: codexInstalled,
-      version: codexInstalled ? "3.0.0" : null,
+      version: codexInstalled ? codexRuntimeMeta?.version || "3.0.1" : null,
       installPath: codexInstalled ? codexCfgPath : null,
       realPath: codexInstalled ? codexDir : null,
       isLink: false,
@@ -313,10 +322,10 @@ export function discoverUpcomingHosts({ homeDir = os.homedir() } = {}) {
     },
     {
       platform: "pi",
-      hostDetected: fs.existsSync(piDir),
+      hostDetected: fs.existsSync(piAgentDir) || fs.existsSync(piDir),
       hostPath: piAgentDir,
       installed: piInstalled,
-      version: piMeta?.version || (piInstalled ? "3.0.0" : null),
+      version: piMeta?.version || piCfg?.version || (piInstalled ? "3.0.1" : null),
       installPath: piInstalled ? piExtDir : null,
       realPath: piInstalled ? resolveRealSafe(piExtDir) : null,
       isLink: false,

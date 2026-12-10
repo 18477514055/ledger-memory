@@ -16,6 +16,7 @@ import {
   isUnderReal,
   readJsonSafe,
   readTextSafe,
+  withFileLock,
   writeFileAtomic,
   writeJsonAtomic,
 } from "./utils.js";
@@ -925,26 +926,38 @@ function savePrincipleState(state) {
 }
 
 /** 模型提议一条根本原则（绝不直接改 PRINCIPLES.md） */
-export function proposePrinciple(projectRoot, { title, content, rationale = "", conversationId = "unknown" }) {
-  const state = loadPrincipleState();
-  const id = `P-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`;
-  const proposal = {
-    id,
-    projectRoot,
-    title: String(title || "未命名原则").trim(),
-    content: String(content || "").trim(),
-    rationale: String(rationale || "").trim(),
-    conversationId,
-    status: "pending",
-    createdAt: formatLocalTime(new Date(), true),
-  };
-  state.proposals.unshift(proposal);
-  savePrincipleState(state);
-  return {
-    ok: true,
-    proposal,
-    notice: "原则提案已进入待审批队列。根本原则仅限使用者本人在「台账工作台 → 原则审批」中点击批准，模型无法自行生效。",
-  };
+export function proposePrinciple(projectRoot, { title, content, rationale = "", conversationId = "unknown" } = {}) {
+  const cleanContent = String(content || "").trim();
+  const cleanTitle = String(title || "").trim();
+  const cleanRationale = String(rationale || "").trim();
+  if (!cleanContent) {
+    return {
+      ok: false,
+      error: "参数校验失败：原则提议正文（content）不能为空，请提供具体的原则条款内容（title + content）。",
+    };
+  }
+  return withFileLock("principles-state", () => {
+    const state = loadPrincipleState();
+    const id = `P-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`;
+    const proposal = {
+      id,
+      projectRoot,
+      title: cleanTitle || "未命名原则",
+      content: cleanContent,
+      rationale: cleanRationale,
+      conversationId,
+      status: "pending",
+      createdAt: formatLocalTime(new Date(), true),
+    };
+    state.proposals.unshift(proposal);
+    savePrincipleState(state);
+    return {
+      ok: true,
+      proposal,
+      notice:
+        "原则提案已进入待审批队列。请使用者在工作台「原则审批」中点击批准，或先通过 ledger_principles_access 申请限时直写授权后再写入。",
+    };
+  });
 }
 
 /** 列出原则提案 */

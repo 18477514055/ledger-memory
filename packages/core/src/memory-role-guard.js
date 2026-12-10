@@ -31,13 +31,15 @@ export function refuseMemoryRoleCollision(memoryRoot, manifest, targetKind, targ
   if (!isUnderReal(memoryRoot, targetAbs)) {
     return { ok: false, status: 403, reason: "安全拒绝：目标超出记忆目录边界。" };
   }
-  // 禁止符号链接直接读写
+  // 禁止符号链接直接读写（直接 lstatSync，避免 existsSync 漏检指向不存在目标的悬空软链）
   try {
-    if (fs.existsSync(targetAbs) && fs.lstatSync(targetAbs).isSymbolicLink()) {
+    if (fs.lstatSync(targetAbs).isSymbolicLink()) {
       return { ok: false, status: 403, reason: "安全拒绝：不允许通过符号链接读写记忆文件。" };
     }
-  } catch {
-    // 忽略 lstat 异常
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      return { ok: false, status: 403, reason: `安全拒绝：无法校验目标路径类型（${err?.code || "ERR"}）。` };
+    }
   }
 
   const targetKey = normalizePathKey(targetAbs);
@@ -68,11 +70,18 @@ export function refuseMemoryRoleCollision(memoryRoot, manifest, targetKind, targ
     }
   }
 
-  // 即使未在清单显式登记，常规 PRINCIPLES.md 仍受保护
+  // 即使未在清单显式登记，常规 PRINCIPLES.md（含悬空软链）仍受保护
   const conventionalPrinciples = path.join(memoryRoot, "PRINCIPLES.md");
+  let principlesPresent = false;
+  try {
+    fs.lstatSync(conventionalPrinciples);
+    principlesPresent = true;
+  } catch {
+    principlesPresent = false;
+  }
   if (
     targetKind !== "principles" &&
-    fs.existsSync(conventionalPrinciples) &&
+    (principlesPresent || writing) &&
     normalizePathKey(conventionalPrinciples) === targetKey
   ) {
     return { ok: false, status: 403, reason: "安全拒绝：根本原则文件 PRINCIPLES.md 不能作为普通记忆编辑。" };

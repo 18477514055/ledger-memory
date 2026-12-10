@@ -15,6 +15,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 
 import {
+  CORE_VERSION,
   SETTING_SPECS,
   appendJournalEntry,
   archiveActiveEntries,
@@ -147,7 +148,12 @@ function loadWorkbenchHtml() {
   return "<!doctype html><html><body><h3>台账工作台尚未构建，请运行 npm.cmd run build</h3></body></html>";
 }
 
-export function createLedgerMcpServer({ serverName = "ledger-memory", version = "3.0.0", workbenchHtmlPath = null } = {}) {
+export function createLedgerMcpServer({
+  serverName = "ledger-memory",
+  version = CORE_VERSION,
+  workbenchHtmlPath = null,
+  includeAppTools = true,
+} = {}) {
   // G6：启动时幂等落盘能力清单 ~/.ledger-memory/capabilities.json（绝不污染工作区）
   try {
     writeCapabilityManifest({
@@ -164,26 +170,28 @@ export function createLedgerMcpServer({ serverName = "ledger-memory", version = 
     version,
   });
 
-  // ── UI 资源注册 ─────────────────────────────────────────────────────────
-  server.registerResource(
-    "ledger-workbench-app",
-    WORKBENCH_APP_URI,
-    {
-      mimeType: "text/html;profile=mcp-app",
-      _meta: { ui: { prefersBorder: false } },
-    },
-    async () => ({
-      contents: [
-        {
-          uri: WORKBENCH_APP_URI,
-          mimeType: "text/html;profile=mcp-app",
-          text: workbenchHtmlPath && fs.existsSync(workbenchHtmlPath)
-          ? fs.readFileSync(workbenchHtmlPath, "utf8")
-          : loadWorkbenchHtml(),
-        },
-      ],
-    })
-  );
+  // ── UI 资源注册（仅支持 MCP Apps 的宿主注册工作台资源与 app_* 按钮工具） ──
+  if (includeAppTools) {
+    server.registerResource(
+      "ledger-workbench-app",
+      WORKBENCH_APP_URI,
+      {
+        mimeType: "text/html;profile=mcp-app",
+        _meta: { ui: { prefersBorder: false } },
+      },
+      async () => ({
+        contents: [
+          {
+            uri: WORKBENCH_APP_URI,
+            mimeType: "text/html;profile=mcp-app",
+            text: workbenchHtmlPath && fs.existsSync(workbenchHtmlPath)
+              ? fs.readFileSync(workbenchHtmlPath, "utf8")
+              : loadWorkbenchHtml(),
+          },
+        ],
+      })
+    );
+  }
 
   // ═════════════════════════════════════════════════════════════════════════
   // 23 个标准模型工具
@@ -920,6 +928,13 @@ export function createLedgerMcpServer({ serverName = "ledger-memory", version = 
 
   // ═════════════════════════════════════════════════════════════════════════
   // 统一「台账工作台」MCP App 入口（aux_pane 侧边栏 + global 左侧全局）
+  // ═════════════════════════════════════════════════════════════════════════
+  if (!includeAppTools) {
+    return server;
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════
+  // 统一工作台入口（MCP Apps 宿主：Antigravity 等）
   // ═════════════════════════════════════════════════════════════════════════
   server.registerTool(
     "open_ledger_workbench",

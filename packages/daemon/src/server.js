@@ -77,8 +77,31 @@ const MAX_BODY_BYTES = 8 * 1024 * 1024;
 
 function isAllowedHostHeader(host = "") {
   const h = String(host || "").trim().toLowerCase();
-  if (!h) return true;
+  if (!h) return false;
   return /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(h);
+}
+
+function isAllowedOriginHeader(origin) {
+  if (!origin) return true;
+  try {
+    const u = new URL(String(origin));
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    return /^(127\.0\.0\.1|localhost|\[::1\])$/.test(u.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function parseCookies(cookieHeader = "") {
+  const out = {};
+  for (const part of String(cookieHeader || "").split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = decodeURIComponent(v);
+  }
+  return out;
 }
 
 function constantTimeEqual(a, b) {
@@ -88,13 +111,13 @@ function constantTimeEqual(a, b) {
   return crypto.timingSafeEqual(ba, bb);
 }
 
-function extractToken(req, urlObj) {
+function extractToken(req) {
   const auth = String(req.headers.authorization || "");
   if (auth.startsWith("Bearer ")) return auth.slice(7).trim();
   const xTok = req.headers["x-ledger-token"];
   if (typeof xTok === "string" && xTok.trim()) return xTok.trim();
-  const qTok = urlObj.searchParams.get("token");
-  if (qTok) return qTok.trim();
+  const cookies = parseCookies(req.headers.cookie);
+  if (cookies.ledger_session) return cookies.ledger_session.trim();
   return "";
 }
 
@@ -133,7 +156,10 @@ function readJsonBody(req) {
   });
 }
 
-function serveStaticFile(res, relFile, injectToken = null) {
+const WEB_UI_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
+
+function serveStaticFile(res, relFile) {
   const safeRel = relFile === "/" || !relFile ? "index.html" : relFile.replace(/^\/+/, "");
   if (safeRel.includes("..")) {
     return sendJson(res, 403, { ok: false, error: "Forbidden" });
@@ -154,15 +180,18 @@ function serveStaticFile(res, relFile, injectToken = null) {
             ? "image/svg+xml"
             : "application/octet-stream";
 
-  let content = fs.readFileSync(full, "utf8");
-  if (ext === ".html") {
-    content = content.replace("/*__LEDGER_DAEMON_TOKEN_VALUE__*/", () => JSON.stringify(injectToken || ""));
-  }
-  res.writeHead(200, {
+  const content = fs.readFileSync(full, "utf8");
+  const headers = {
     "Content-Type": mime,
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
-  });
+  };
+  if (ext === ".html") {
+    headers["Content-Security-Policy"] = WEB_UI_CSP;
+    headers["X-Frame-Options"] = "DENY";
+    headers["Referrer-Policy"] = "no-referrer";
+  }
+  res.writeHead(200, headers);
   res.end(content);
 }
 
@@ -205,7 +234,7 @@ export async function startDaemon(options = {}) {
   const idleExitMinutes = Number(
     options.idleExitMinutes !== undefined ? options.idleExitMinutes : settings.daemonIdleExitMinutes || 0
   );
-  const token = options.token || crypto.randomBytes(24).toString("hex");
+  const token = options.token || crypto.randomBytes(32).toString("hex");
   const startedAtMs = Date.now();
   let lastActivityAt = startedAtMs;
   let closed = false;
@@ -215,14 +244,14 @@ export async function startDaemon(options = {}) {
     ? autoAdoptPreExistingPlugins(options.discoverOpts || {}).scan
     : discoverAllLocalPlugins(options.discoverOpts || {});
 
-  // 维护 Streamable HTTP MCP 会话（支持有状态会话与无状态单次请求）
-  const mcpSessions = new Map();
-
   const server = http.createServer(async (req, res) => {
     lastActivityAt = Date.now();
 
     if (!isAllowedHostHeader(req.headers.host)) {
       return sendJson(res, 403, { ok: false, error: "Forbidden host header" });
+    }
+    if (!isAllowedOriginHeader(req.headers.origin)) {
+      return sendJson(res, 403, { ok: false, error: "Forbidden cross-origin request" });
     }
 
     const urlObj = new URL(req.url || "/", "http://127.0.0.1");
@@ -265,15 +294,25 @@ export async function startDaemon(options = {}) {
         pathname === "/fluent.css")
     ) {
       if (pathname === "/" || pathname === "/index.html") {
+        // 兼容浏览器通过 /?token=... 首次免密进入：立即换发 HttpOnly Cookie 并 302 清除地址栏明文 Token
         const qTok = urlObj.searchParams.get("token") || "";
-        const valid = qTok && constantTimeEqual(qTok, token);
-        return serveStaticFile(res, "index.html", valid ? token : "");
+        if (qTok && constantTimeEqual(qTok, token)) {
+          res.writeHead(302, {
+            Location: "/",
+            "Set-Cookie": `ledger_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/`,
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+          });
+          res.end();
+          return;
+        }
+        return serveStaticFile(res, "index.html");
       }
       return serveStaticFile(res, pathname);
     }
 
-    // 3. 其余全部 /mcp 与 /api/* 接口强校验 Bearer Token
-    const supplied = extractToken(req, urlObj);
+    // 3. 其余全部 /mcp 与 /api/* 接口强校验 Bearer Token（或同源 HttpOnly Cookie）
+    const supplied = extractToken(req);
     if (!supplied || !constantTimeEqual(supplied, token)) {
       return sendJson(res, 401, {
         ok: false,
@@ -282,17 +321,14 @@ export async function startDaemon(options = {}) {
     }
 
     try {
-      // ── 4. 官方 Streamable HTTP MCP 端点 (/mcp) ─────────────────────────
+      // ── 4. 官方 Streamable HTTP MCP 端点 (/mcp，无状态模式) ──────────────
       if (pathname === "/mcp") {
-        const sessionId = req.headers["mcp-session-id"];
-        if (sessionId && mcpSessions.has(sessionId)) {
-          const entry = mcpSessions.get(sessionId);
-          await entry.transport.handleRequest(req, res);
-          return;
-        }
-
-        // 无状态/新会话处理：新建 McpServer + StreamableHTTPServerTransport
-        const mcpServer = createLedgerMcpServer({ serverName: "ledger-memory", version: CORE_VERSION });
+        const includeAppTools = urlObj.searchParams.get("appTools") !== "0";
+        const mcpServer = createLedgerMcpServer({
+          serverName: "ledger-memory",
+          version: CORE_VERSION,
+          includeAppTools,
+        });
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: undefined, // 无状态模式最兼容所有 Coding Agent 并发连接与重连
           enableJsonResponse: true,
@@ -604,7 +640,7 @@ export async function startDaemon(options = {}) {
       webUi: `http://127.0.0.1:${boundPort}/`,
     },
   };
-  writeJsonAtomic(daemonStateFilePath(), statePayload);
+  writeJsonAtomic(daemonStateFilePath(), statePayload, { mode: 0o600 });
 
   // 可选空闲自动退出定时器
   let idleTimer = null;
@@ -622,14 +658,6 @@ export async function startDaemon(options = {}) {
     if (closed) return;
     closed = true;
     if (idleTimer) clearInterval(idleTimer);
-    for (const s of mcpSessions.values()) {
-      try {
-        await s.transport.close();
-      } catch {
-        // 忽略
-      }
-    }
-    mcpSessions.clear();
     await new Promise((resolve) => server.close(() => resolve()));
     // 仅当 daemon.json 仍属于本进程时才清理，防止误删新实例记录
     try {

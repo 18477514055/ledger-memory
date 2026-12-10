@@ -16,6 +16,12 @@ const pkgMeta = JSON.parse(fs.readFileSync(path.join(pkgRoot, "package.json"), "
 const piAgentDir = process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent");
 const extDir = path.join(piAgentDir, "extensions", "ledger-memory");
 const piCfgPath = path.join(piAgentDir, "ledger-memory.json");
+const forceCreate = process.argv.includes("--force");
+
+if (!fs.existsSync(piAgentDir) && !forceCreate) {
+  console.log(`ℹ️ 未检测到本机 Pi 目录 (${piAgentDir})，已安全跳过安装（如需强制创建请追加 --force）。`);
+  process.exit(0);
+}
 
 function writeAtomic(filePath, content) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -24,10 +30,10 @@ function writeAtomic(filePath, content) {
   fs.renameSync(tmp, filePath);
 }
 
-// 1. 备份既有配置至 ~/.ledger-memory/backups/pi/
+// 1. 备份既有配置至统一目录 ~/.ledger-memory/plugin-backups/pi/（与记忆枢纽一键回滚对齐）
 const homeDir = process.env.LEDGER_MEMORY_HOME?.trim() || path.join(os.homedir(), ".ledger-memory");
 const backupId = new Date().toISOString().replace(/[:.]/g, "-");
-const backupDir = path.join(homeDir, "backups", "pi", backupId);
+const backupDir = path.join(homeDir, "plugin-backups", "pi", backupId);
 const backedFiles = [];
 for (const fp of [piCfgPath, path.join(extDir, "index.ts")]) {
   if (fs.existsSync(fp)) {

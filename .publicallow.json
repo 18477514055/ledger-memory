@@ -9,6 +9,7 @@
     "DESIGN_SYSTEM.md",
     ".gitignore",
     ".publicallow.json",
+    ".github/**",
     "adapters/**",
     "packages/core/package.json",
     "packages/core/src/**",

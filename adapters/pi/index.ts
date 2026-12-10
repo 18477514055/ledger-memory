@@ -76,6 +76,27 @@ function notifyDaemonAsync(pathname: string, body: Record<string, unknown>): voi
 	}
 }
 
+function readPiSettingSync<T>(key: string, fallback: T): T {
+	try {
+		const home = process.env.LEDGER_MEMORY_HOME?.trim() || path.join(os.homedir(), ".ledger-memory");
+		const cfgFile = path.join(home, "settings", "pi.json");
+		if (!fs.existsSync(cfgFile)) return fallback;
+		const parsed = JSON.parse(fs.readFileSync(cfgFile, "utf8"));
+		const vals = parsed?.values ?? parsed;
+		return vals && key in vals ? vals[key] : fallback;
+	} catch {
+		return fallback;
+	}
+}
+
+function disabledResult() {
+	return okText({
+		ok: false,
+		disabled: true,
+		notice: "pi-ledger-memory 已在「记忆枢纽」中暂停，如需恢复请前往桌面端开启或编辑 ~/.pi/agent/ledger-memory.json。",
+	});
+}
+
 function okText(data: unknown) {
 	return {
 		content: [{ type: "text" as const, text: typeof data === "string" ? data : JSON.stringify(data, null, 2) }],
@@ -106,6 +127,7 @@ export default function ledgerMemoryPiExtension(pi: ExtensionAPI) {
 				projectRoot: Type.Optional(Type.String({ description: "可选项目根目录" })),
 			}),
 			async execute(_id, params) {
+				if (!isEnabled()) return disabledResult();
 				const core = await loadCore();
 				const root = await targetRoot(params.projectRoot);
 				const out = core.getProjectStatus(root, currentSid);
@@ -126,6 +148,7 @@ export default function ledgerMemoryPiExtension(pi: ExtensionAPI) {
 				projectRoot: Type.Optional(Type.String()),
 			}),
 			async execute(_id, params) {
+				if (!isEnabled()) return disabledResult();
 				const core = await loadCore();
 				const root = await targetRoot(params.projectRoot);
 				const t = params.target || "active";
@@ -160,6 +183,7 @@ export default function ledgerMemoryPiExtension(pi: ExtensionAPI) {
 				projectRoot: Type.Optional(Type.String()),
 			}),
 			async execute(_id, params) {
+				if (!isEnabled()) return disabledResult();
 				const core = await loadCore();
 				const root = await targetRoot(params.projectRoot);
 				const t = params.target || "active";
@@ -195,6 +219,7 @@ export default function ledgerMemoryPiExtension(pi: ExtensionAPI) {
 				projectRoot: Type.Optional(Type.String()),
 			}),
 			async execute(_id, params) {
+				if (!isEnabled()) return disabledResult();
 				const core = await loadCore();
 				const root = await targetRoot(params.projectRoot);
 				const out = core.initProjectLedger(root, { protocol: params.protocol });
@@ -216,6 +241,7 @@ export default function ledgerMemoryPiExtension(pi: ExtensionAPI) {
 				projectRoot: Type.Optional(Type.String()),
 			}),
 			async execute(_id, params) {
+				if (!isEnabled()) return disabledResult();
 				const core = await loadCore();
 				const root = await targetRoot(params.projectRoot);
 				const out = core.writeTurnSummaryL1(root, {
@@ -240,6 +266,7 @@ export default function ledgerMemoryPiExtension(pi: ExtensionAPI) {
 				projectRoot: Type.Optional(Type.String()),
 			}),
 			async execute(_id, params) {
+				if (!isEnabled()) return disabledResult();
 				const core = await loadCore();
 				const root = await targetRoot(params.projectRoot);
 				return okText(core.searchMemory(root, { query: params.query, limit: params.limit || 20 }));
@@ -258,6 +285,7 @@ export default function ledgerMemoryPiExtension(pi: ExtensionAPI) {
 				projectRoot: Type.Optional(Type.String()),
 			}),
 			async execute(_id, params) {
+				if (!isEnabled()) return disabledResult();
 				const core = await loadCore();
 				const root = await targetRoot(params.projectRoot);
 				return okText(core.migrateProjectLedger(root, { op: params.op || "v4", dryRun: params.dryRun !== false }));
@@ -269,29 +297,52 @@ export default function ledgerMemoryPiExtension(pi: ExtensionAPI) {
 		defineTool({
 			name: "ledger_propose_principle",
 			label: "提议原则变更",
-			description: "向使用者提交根本原则（PRINCIPLES.md）变更提案，等待在「记忆枢纽」桌面端审批。",
+			description: "向使用者提交根本原则（PRINCIPLES.md）变更提案，等待使用者在工作台或「记忆枢纽」中批准。",
 			parameters: Type.Object({
-				proposedText: Type.String(),
-				reason: Type.String(),
+				title: Type.String({ description: "原则条目标题" }),
+				content: Type.String({ description: "建议写入的原则正文条款" }),
+				rationale: Type.Optional(Type.String({ description: "提议理由与依据" })),
 				projectRoot: Type.Optional(Type.String()),
 			}),
 			async execute(_id, params) {
+				if (!isEnabled()) return disabledResult();
 				const core = await loadCore();
 				const root = await targetRoot(params.projectRoot);
-				return okText(core.proposePrinciple(root, { proposedText: params.proposedText, reason: params.reason, conversationId: currentSid }));
+				const out = core.proposePrinciple(root, {
+					title: params.title,
+					content: params.content,
+					rationale: params.rationale || "",
+					conversationId: currentSid,
+				});
+				notifyDaemonAsync("/api/audit/record", {
+					platform: "pi",
+					source: "pi-tool",
+					tool: "ledger_propose_principle",
+					projectRoot: root,
+					ok: Boolean(out?.ok),
+					summary: params.title,
+				});
+				return okText(out);
 			},
 		}),
 	);
 
-	// ── 生命周期钩子与 PRINCIPLES.md 物理防线 ─────────────────────────
+	// ── 生命周期钩子与 PRINCIPLES.md 防手滑守卫 ─────────────────────────
 	pi.on("session_start", async (_ev: any, ctx: ExtensionContext) => {
 		currentSid = ctx.sessionManager.getSessionId() ?? "pi-default";
 		if (!isEnabled()) return;
 		try {
 			const core = await loadCore();
+			const settings = core.loadPlatformSettings ? core.loadPlatformSettings("pi") : {};
+			if (settings.piSyncSessionOnStart === false) return;
 			const cwd = process.cwd();
+			const root = await targetRoot();
 			core.recordSessionContext(currentSid, { cwd, workspacePaths: [cwd], platform: "pi" });
-			notifyDaemonAsync("/api/sync/project", { platform: "pi", conversationId: currentSid, projectRoot: cwd });
+			notifyDaemonAsync("/api/sync/project", { platform: "pi", conversationId: currentSid, projectRoot: root });
+			const inj = core.buildSessionStartInjection?.(root, core.normalizeSessionKey(currentSid, "pi"));
+			if (inj?.text && typeof (ctx as any)?.injectSystemMessage === "function") {
+				(ctx as any).injectSystemMessage(inj.text);
+			}
 		} catch {
 			// 忽略初始化异常
 		}
@@ -299,55 +350,91 @@ export default function ledgerMemoryPiExtension(pi: ExtensionAPI) {
 
 	pi.on("tool_call", async (event: any) => {
 		if (!isEnabled()) return;
-		const name = String(event?.toolName ?? "").toLowerCase();
-		const input = event?.input ?? event?.args ?? {};
-		const targetPath = String(input?.path ?? input?.filePath ?? input?.Path ?? "");
-		const isMut = name === "write" || name === "edit" || name.includes("write_file") || name.includes("edit_file");
-		const touchesPrinciples =
-			(isMut && path.basename(targetPath).toUpperCase() === "PRINCIPLES.MD") ||
-			(name === "ledger_write" && String(input?.target || "").toLowerCase() === "principles");
+		try {
+			const core = await loadCore();
+			const settings = core.loadPlatformSettings ? core.loadPlatformSettings("pi") : {};
+			if (settings.piBlockPrinciplesToolCall === false) return;
+			const name = String(event?.toolName ?? "");
+			const input = event?.input ?? event?.args ?? {};
+			const root = await targetRoot();
+			const authWin = core.getPrincipleAuthStatus?.(root);
+			if (authWin?.active) return;
 
-		if (touchesPrinciples) {
-			notifyDaemonAsync("/api/audit/record", {
-				platform: "pi",
-				source: "pi:tool_call",
-				tool: name,
-				conversationId: currentSid,
-				projectRoot: process.cwd(),
-				ok: true,
-				blocked: true,
-				summary: "Pi 原则物理防线拦截：禁止直接修改 PRINCIPLES.md",
-			});
-			return {
-				block: true,
-				reason: "【项目台账安全防线】检测到尝试修改根本原则（PRINCIPLES.md），已物理阻断。请改用 ledger_propose_principle 提交提案，由使用者在「记忆枢纽」桌面端亲自审批。",
-			};
+			const lowerName = name.toLowerCase();
+			const isLedgerPrin = lowerName === "ledger_write" && String(input?.target || "").toLowerCase() === "principles";
+			const detected = isLedgerPrin
+				? {
+						matched: true,
+						channel: "ledger_write",
+						targetName: "PRINCIPLES.MD",
+						reason: "检测到尝试通过 ledger_write 修改根本原则，请改用 ledger_propose_principle 提交提案或先申请限时授权。",
+					}
+				: core.detectPrincipleMutation(root, name, input, { cwd: process.cwd() });
+
+			if (detected?.matched) {
+				notifyDaemonAsync("/api/audit/record", {
+					platform: "pi",
+					source: "pi:tool_call",
+					tool: name,
+					conversationId: currentSid,
+					projectRoot: root,
+					ok: true,
+					blocked: true,
+					summary: `Pi 原则防手滑拦截（${detected.channel || "file"}）：${detected.targetName || "PRINCIPLES.md"}`,
+				});
+				return {
+					block: true,
+					reason: `【项目台账安全防线】${detected.reason || "检测到尝试修改根本原则（PRINCIPLES.md），已阻断。"}`,
+				};
+			}
+		} catch {
+			// 不因拦截判断异常拖垮 Pi 工具链
 		}
 	});
 
-	// ── 原生 /ledger 命令 ──────────────────────────────────────────────
-	pi.registerCommand("ledger", {
-		description: "项目台账（Ledger Memory）：查看状态 / V4 迁移提示 / 记忆枢纽桌面端引导",
-		handler: async (args: string, ctx: any) => {
-			const core = await loadCore();
+	pi.on("agent_end", async () => {
+		if (!isEnabled()) return;
+		try {
 			const root = await targetRoot();
-			const st = core.getProjectStatus(root, currentSid);
-			const lines = [
-				`记忆枢纽 · Pi 台账扩展（当前开关：${isEnabled() ? "已开启" : "已暂停"}）`,
-				`项目目录：${root}`,
-				st.initialized
-					? `协议版本：V${st.protocolVersion} (${st.manifestFile}) · rev ${st.revision} · 活跃行数 ${st.activeLines}/${st.maxActiveLines}`
-					: `未初始化台账：${st.message}`,
-				"",
-				"桌面可视化管理与各平台独立配置：双击桌面「记忆枢纽」图标，或通过以下渠道获取最新版：",
-				"  记忆枢纽桌面端 (GitHub Releases)：https://github.com/18477514055/ledger-memory/releases",
-				"  本插件国内镜像更新：npm install -g pi-ledger-memory --registry=https://registry.npmmirror.com",
-				"  本插件官方 npm 更新：npm install -g pi-ledger-memory",
-				"  跨平台主仓库：https://github.com/18477514055/ledger-memory",
-			];
-			const text = lines.join("\n");
-			if (ctx?.hasUI) ctx.ui.notify(text, "info");
-			else console.log(text);
-		},
+			notifyDaemonAsync("/api/audit/record", {
+				platform: "pi",
+				source: "pi:agent_end",
+				tool: "agent_end",
+				conversationId: currentSid,
+				projectRoot: root,
+				ok: true,
+				summary: "Pi 回合结束状态同步",
+			});
+		} catch {
+			// 忽略异常
+		}
 	});
+
+	// ── 原生 /ledger 命令（受 piRegisterSlashLedger 独立开关控制） ────────
+	if (readPiSettingSync("piRegisterSlashLedger", true) !== false) {
+		pi.registerCommand("ledger", {
+			description: "项目台账（Ledger Memory）：查看状态 / V4 迁移提示 / 记忆枢纽桌面端引导",
+			handler: async (_args: string, ctx: any) => {
+				const core = await loadCore();
+				const root = await targetRoot();
+				const st = core.getProjectStatus(root, currentSid);
+				const lines = [
+					`记忆枢纽 · Pi 台账扩展（当前开关：${isEnabled() ? "已开启" : "已暂停"}）`,
+					`项目目录：${root}`,
+					st.initialized
+						? `协议版本：V${st.protocolVersion} (${st.manifestFile}) · rev ${st.revision} · 活跃行数 ${st.activeLines}/${st.maxActiveLines}`
+						: `未初始化台账：${st.message}`,
+					"",
+					"桌面可视化管理与各平台独立配置：双击桌面「记忆枢纽」图标，或通过以下渠道获取最新版：",
+					"  记忆枢纽桌面端 (GitHub Releases)：https://github.com/18477514055/ledger-memory/releases",
+					"  本插件国内镜像更新：npm install -g pi-ledger-memory --registry=https://registry.npmmirror.com",
+					"  本插件官方 npm 更新：npm install -g pi-ledger-memory",
+					"  跨平台主仓库：https://github.com/18477514055/ledger-memory",
+				];
+				const text = lines.join("\n");
+				if (ctx?.hasUI) ctx.ui.notify(text, "info");
+				else console.log(text);
+			},
+		});
+	}
 }

@@ -11,7 +11,7 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { app, BrowserWindow, shell, ipcMain, Menu } from "electron";
 import { ensureDaemonRunning, startDaemon } from "@ledger-memory/daemon";
-import { getLedgerMemoryHome, writeJsonAtomic, formatLocalTime } from "@ledger-memory/core";
+import { CORE_VERSION, getLedgerMemoryHome, writeJsonAtomic, formatLocalTime } from "@ledger-memory/core";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let mainWindow = null;
@@ -36,7 +36,7 @@ function registerDesktopInstallMarker() {
     writeJsonAtomic(markerPath, {
       name: "记忆枢纽",
       enName: "Ledger Core",
-      version: "3.0.0",
+      version: CORE_VERSION,
       desktopDir: path.resolve(__dirname, ".."),
       execPath: process.execPath,
       updatedAt: formatLocalTime(new Date(), true),
@@ -61,7 +61,7 @@ async function resolveDaemonEndpoint() {
   return { port: fallbackInlineDaemon.port, token: fallbackInlineDaemon.token, external: false };
 }
 
-function createMainWindow({ port, token }) {
+async function createMainWindow({ port, token }) {
   Menu.setApplicationMenu(null);
   const iconPath = path.resolve(__dirname, "../assets/icon.png");
   const win = new BrowserWindow({
@@ -80,14 +80,34 @@ function createMainWindow({ port, token }) {
     },
   });
 
-  const targetUrl = `http://127.0.0.1:${port}/?token=${encodeURIComponent(token)}`;
-  win.loadURL(targetUrl);
+  const originUrl = `http://127.0.0.1:${port}`;
+  // 通过 HttpOnly; SameSite=Strict Cookie 实现免密无感鉴权，绝不在 URL 或 window 全局暴露裸 Token
+  await win.webContents.session.cookies.set({
+    url: originUrl,
+    name: "ledger_session",
+    value: token,
+    httpOnly: true,
+    sameSite: "strict",
+    path: "/",
+  });
+  win.loadURL(`${originUrl}/`);
 
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//.test(url)) {
+    if (/^https?:\/\//.test(url) && !url.startsWith(`${originUrl}/`)) {
       shell.openExternal(url);
+      return { action: "deny" };
     }
-    return { action: "deny" };
+    return { action: "allow" };
+  });
+
+  // 禁止主窗口导航跳离本地 Daemon 源（外链自动交由系统默认浏览器打开）
+  win.webContents.on("will-navigate", (event, url) => {
+    if (!url.startsWith(`${originUrl}/`) && url !== originUrl) {
+      event.preventDefault();
+      if (/^https?:\/\//.test(url)) {
+        shell.openExternal(url);
+      }
+    }
   });
 
   win.on("closed", () => {
@@ -104,11 +124,13 @@ ipcMain.handle("ledger:open-external", (_ev, url) => {
   return false;
 });
 
-app.whenReady().then(async () => {
-  registerDesktopInstallMarker();
-  const ep = await resolveDaemonEndpoint();
-  mainWindow = createMainWindow(ep);
-});
+if (gotLock) {
+  app.whenReady().then(async () => {
+    registerDesktopInstallMarker();
+    const ep = await resolveDaemonEndpoint();
+    mainWindow = await createMainWindow(ep);
+  });
+}
 
 // 严格纯控制台策略：关窗即彻底退出本应用，绝不驻留托盘，也绝不停止独立后台 Daemon
 app.on("window-all-closed", async () => {

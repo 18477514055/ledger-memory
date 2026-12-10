@@ -5,6 +5,9 @@
   "type": "module",
   "description": "记忆枢纽（Ledger Core）独立桌面控制台（Electron · Windows x64 / Linux）：Fluent 2 视觉、彻底解耦后台服务、全平台插件中心与全局看板。",
   "main": "src/main.mjs",
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "scripts": {
     "start": "electron .",
     "pack:win": "electron-builder --win --x64",

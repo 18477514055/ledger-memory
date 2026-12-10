@@ -44,7 +44,7 @@ function loadEsbuild() {
   const candidates = [
     process.env.ESBUILD_PATH,
     path.join(MONO_ROOT, "package.json"),
-    path.resolve(MONO_ROOT, "..", "01-工作环境", "package.json"),
+    process.env.AGY_REPO_DIR ? path.join(process.env.AGY_REPO_DIR, "package.json") : null,
   ].filter(Boolean);
   for (const c of candidates) {
     try {
@@ -203,12 +203,17 @@ async function buildAdapter(esbuild, target) {
       env: { ...process.env, LEDGER_NO_AUTO_DAEMON: "1" },
     });
     const toolsLine = (mcpRes.stdout || "").split(/\r?\n/).find((l) => l.includes('"id":2'));
-    const toolCount = toolsLine ? JSON.parse(toolsLine)?.result?.tools?.length || 0 : 0;
-    if (toolCount < 23) {
-      console.error(`❌ Codex MCP 冒烟失败：工具数 ${toolCount} < 23`);
+    const toolNames = toolsLine ? (JSON.parse(toolsLine)?.result?.tools || []).map((t) => t.name) : [];
+    const toolCount = toolNames.length;
+    if (toolCount !== 23) {
+      console.error(`❌ Codex MCP 冒烟失败：期望严格暴露 23 个标准模型工具，实测 ${toolCount}`);
       process.exit(1);
     }
-    console.log(`  ✅ Codex 冒烟通过（PreToolUse exit=2 · MCP tools=${toolCount}）`);
+    if (toolNames.includes("app_principles_decide") || !toolNames.includes("ledger_principles_access")) {
+      console.error("❌ Codex MCP 工具裁剪异常：应移除 app_principles_decide 并保留 ledger_principles_access");
+      process.exit(1);
+    }
+    console.log(`  ✅ Codex 冒烟通过（PreToolUse exit=2 · MCP 精简标准工具=${toolCount}）`);
   } else if (target === "pi") {
     fs.mkdirSync(path.join(outDir, "ext"), { recursive: true });
     fs.copyFileSync(path.join(adapterSrc, "index.ts"), path.join(outDir, "ext", "index.ts"));
@@ -243,6 +248,21 @@ async function buildAdapter(esbuild, target) {
     process.exit(1);
   }
   console.log(`  ✅ README 单一真源核对通过（${outBytes} B，与 adapters/${target}/README.md 逐字节一致）`);
+
+  // npm pack --dry-run 产物结构断言（防止缺 bin/dist/ext 文件发布事故）
+  const packOut = runCmd(NPM_BIN, ["pack", "--dry-run", "--json"], { cwd: outDir });
+  const packInfo = JSON.parse(packOut);
+  const packedPaths = new Set((packInfo?.[0]?.files || []).map((f) => f.path));
+  const mustHave =
+    target === "codex"
+      ? ["README.md", "LICENSE", "SKILL.md", "bin/install-codex.mjs", "dist/mcp-bridge.mjs", "dist/hook-dispatch.mjs"]
+      : ["README.md", "LICENSE", "bin/install-pi.mjs", "ext/index.ts", "dist/ledger-core.mjs"];
+  const missing = mustHave.filter((f) => !packedPaths.has(f));
+  if (missing.length > 0) {
+    console.error(`❌ npm pack 产物缺失必选文件：${missing.join(", ")}`);
+    process.exit(1);
+  }
+  console.log(`  ✅ npm pack 产物结构断言通过（${packedPaths.size} 个文件，必选文件齐全）`);
 
   // npm publish --dry-run 校验包白名单与 bin 规范
   runCmd(NPM_BIN, ["publish", "--dry-run"], { cwd: outDir });

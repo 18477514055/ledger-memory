@@ -7,6 +7,7 @@ export * from "./fingerprint.js";
 export * from "./manifest-mirror.js";
 export * from "./backup.js";
 export * from "./memory-role-guard.js";
+export * from "./principle-guard.js";
 export * from "./settings.js";
 export * from "./project.js";
 export * from "./cards.js";

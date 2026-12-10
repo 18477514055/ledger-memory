@@ -1,7 +1,7 @@
 {
   "name": "codex-ledger-memory",
-  "version": "3.0.1",
-  "description": "项目台账（Ledger Memory for Codex CLI）—— 零依赖自包含 MCP Stdio 桥接器、7 大生命周期 Hooks（含 PRINCIPLES.md exit code 2 物理阻断）与 SKILL.md，兼容跨平台 V4 中立协议与 DSH V3/V2。",
+  "version": "3.0.2",
+  "description": "项目台账（Ledger Memory for Codex CLI）—— 零依赖自包含 MCP Stdio 桥接器（23 标准模型工具）、7 大生命周期 Hooks（含 PRINCIPLES.md exit code 2 防误改与 onFailure=block）与 SKILL.md，兼容跨平台 V4 中立协议与 DSH V3/V2。",
   "keywords": [
     "codex",
     "ledger",
@@ -29,6 +29,6 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.12.0"
   }
 }

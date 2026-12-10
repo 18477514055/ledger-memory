@@ -8,6 +8,7 @@
  * 3. 即使极端沙箱禁止监听本地端口，依然 100% 离线降级为内置 @ledger-memory/core 正常运行，绝不中断对话！
  */
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { CORE_VERSION } from "@ledger-memory/core";
 import { createLedgerMcpServer } from "../src/mcp-factory.js";
 import { ensureDaemonRunning } from "../src/daemon-client.js";
 
@@ -16,9 +17,14 @@ if (process.env.LEDGER_NO_AUTO_DAEMON !== "1") {
   ensureDaemonRunning({ autoSpawn: true, waitTimeoutMs: 1200 }).catch(() => {});
 }
 
+// 纯终端宿主（如 Codex CLI）默认仅暴露 23 个标准模型工具（含 ledger_propose_principle 与 ledger_principles_access），
+// 裁剪掉 17 个需要侧边栏 UI 才能用的 app_* 按钮工具，减少模型干扰并防止误调。
+const includeAppTools = process.env.LEDGER_INCLUDE_APP_TOOLS === "1";
+
 const server = createLedgerMcpServer({
   serverName: process.env.LEDGER_MCP_SERVER_NAME || "ledger-memory",
-  version: "3.0.0",
+  version: CORE_VERSION,
+  includeAppTools,
 });
 const transport = new StdioServerTransport();
 await server.connect(transport);

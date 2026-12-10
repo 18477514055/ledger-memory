@@ -16,9 +16,11 @@ import {
   appendActivityLog,
   buildPreInvocationInjection,
   buildSessionStartInjection,
+  detectPrincipleMutation,
   evaluateCompactionGate,
   formatLocalTime,
   getPluginDataDir,
+  getPrincipleAuthStatus,
   isMemoryQueryTool,
   loadSessionState,
   markFileModified,
@@ -86,18 +88,17 @@ function isFileMutationTool(toolName = "") {
   );
 }
 
-function isPrincipleWriteAttempt(toolName = "", args = {}) {
+function isPrincipleWriteAttempt(projectRoot, cwd, toolName = "", args = {}) {
   const n = String(toolName).toLowerCase();
   if (n.includes("ledger_write") && String(args?.target || "").toLowerCase() === "principles") {
-    return true;
+    return {
+      matched: true,
+      channel: "ledger_write",
+      targetName: "PRINCIPLES.MD",
+      reason: "检测到尝试通过 ledger_write 修改根本原则，请先通过 ledger_principles_access 申请限时授权或用 ledger_propose_principle 提交提案。",
+    };
   }
-  if (isFileMutationTool(n)) {
-    const fp = extractFilePathFromToolArgs(args);
-    if (fp && path.basename(String(fp)).toUpperCase() === "PRINCIPLES.MD") {
-      return true;
-    }
-  }
-  return false;
+  return detectPrincipleMutation(projectRoot, toolName, args, { cwd });
 }
 
 /**
@@ -227,23 +228,28 @@ export function dispatchUnifiedHook(rawEventName, payload = {}) {
         : platform === "opencode"
           ? settings.opencodeToolExecuteGuard !== false
           : true;
-    if (guardEnabled && isPrincipleWriteAttempt(toolCall.name, toolCall.args)) {
+    const authWin = getPrincipleAuthStatus(resolved.projectRoot);
+    const hit =
+      guardEnabled && !authWin?.active
+        ? isPrincipleWriteAttempt(resolved.projectRoot, cwd, toolCall.name, toolCall.args)
+        : { matched: false };
+    if (hit.matched) {
       recordToolUsage({
         platform,
         source: "hook:BeforeTool",
         tool: toolCall.name || "unknown",
         conversationId: rawCid,
-        projectRoot: cwd,
+        projectRoot: resolved.projectRoot || cwd,
         ok: true,
         blocked: true,
-        summary: "原则物理防线拦截：尝试修改 PRINCIPLES.md",
+        summary: `原则防手滑拦截（${hit.channel || "file"}）：尝试修改 ${hit.targetName || "PRINCIPLES.md"}`,
       });
       return {
         ok: true,
         event: ev,
         decision: "force_ask",
         blocked: true,
-        reason: "【项目台账安全防线】检测到尝试修改根本原则（PRINCIPLES.md），必须经由使用者本人确认。",
+        reason: `【项目台账安全防线】${hit.reason || "检测到尝试修改根本原则（PRINCIPLES.md），必须经由使用者本人确认。"}`,
       };
     }
     return { ok: true, event: ev, decision: "allow", blocked: false };

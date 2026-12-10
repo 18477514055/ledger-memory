@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout ledger-memory
+        uses: actions/checkout@v4
+        with:
+          path: ledger-memory
+
+      - name: Checkout dsh-ledger-memory (for cross-platform compat)
+        uses: actions/checkout@v4
+        with:
+          repository: 18477514055/dsh-ledger-memory
+          path: dsh-ledger-memory
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        working-directory: ledger-memory
+        run: npm install --no-audit --no-fund
+
+      - name: Run public sanitization guard
+        working-directory: ledger-memory
+        run: npm run guard:public
+
+      - name: Run all test suites (including DSH cross-platform compat)
+        working-directory: ledger-memory
+        env:
+          CI: "true"
+          DSH_LEDGER_LIB_DIR: ${{ github.workspace }}/dsh-ledger-memory/lib
+        run: npm test
+
+      - name: Dry-run Codex & Pi adapter packaging + npm pack structure assertions
+        working-directory: ledger-memory
+        run: npm run release:adapters:dry

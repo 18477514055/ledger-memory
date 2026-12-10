@@ -10,7 +10,7 @@ import { backupPluginConfig } from "../../packages/daemon/src/plugin-discovery.j
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../..");
-const codexDir = path.join(os.homedir(), ".codex");
+const codexDir = process.env.CODEX_HOME?.trim() ? path.resolve(process.env.CODEX_HOME.trim()) : path.join(os.homedir(), ".codex");
 const cfgPath = path.join(codexDir, "config.toml");
 const hooksPath = path.join(codexDir, "hooks.json");
 const skillDst = path.join(codexDir, "skills", "ledger-memory", "SKILL.md");
@@ -53,10 +53,12 @@ const events = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
 for (const ev of events) {
   const list = Array.isArray(hooksDoc.hooks[ev]) ? hooksDoc.hooks[ev] : [];
   const filtered = list.filter((item) => !String(item?.command || "").includes("hook-dispatch.mjs"));
-  filtered.push({
+  const entry = {
     command: `node "${hookScript}" --event=${ev}`,
     timeout: 8,
-  });
+  };
+  if (ev === "PreToolUse") entry.onFailure = "block";
+  filtered.push(entry);
   hooksDoc.hooks[ev] = filtered;
 }
 writeJsonAtomic(hooksPath, hooksDoc);

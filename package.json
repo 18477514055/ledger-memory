@@ -8,7 +8,7 @@
     "packages/*"
   ],
   "engines": {
-    "node": ">=22.19.0"
+    "node": ">=22.12.0"
   },
   "scripts": {
     "start:daemon": "node packages/daemon/bin/ledger-memory.mjs start",
@@ -20,7 +20,8 @@
     "test:discovery": "node tests/plugin-discovery.test.mjs",
     "test:probes": "node tests/mutation-probes.test.mjs",
     "test:compat": "node tests/cross-platform-compat.test.mjs",
-    "test": "node tests/core-v4.test.mjs && node tests/daemon-mcp.test.mjs && node tests/plugin-discovery.test.mjs && node tests/mutation-probes.test.mjs && node tests/cross-platform-compat.test.mjs",
+    "test:audit-fixes": "node tests/audit-fixes.test.mjs",
+    "test": "node tests/core-v4.test.mjs && node tests/daemon-mcp.test.mjs && node tests/plugin-discovery.test.mjs && node tests/mutation-probes.test.mjs && node tests/audit-fixes.test.mjs && node tests/cross-platform-compat.test.mjs",
     "guard:public": "node scripts/pre-push-guard.mjs",
     "release:adapters:dry": "node scripts/release-adapters.mjs all",
     "release:codex": "node scripts/release-adapters.mjs codex",

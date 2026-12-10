@@ -18,8 +18,23 @@ const cfgPath = path.join(codexDir, "config.toml");
 const hooksPath = path.join(codexDir, "hooks.json");
 const skillDst = path.join(codexDir, "skills", "ledger-memory", "SKILL.md");
 
-const bridgeScript = path.join(pkgRoot, "dist", "mcp-bridge.mjs").replace(/\\/g, "/");
-const hookScript = path.join(pkgRoot, "dist", "hook-dispatch.mjs").replace(/\\/g, "/");
+const homeDir = process.env.LEDGER_MEMORY_HOME?.trim() || path.join(os.homedir(), ".ledger-memory");
+const runtimeDir = path.join(homeDir, "runtime", "codex");
+fs.mkdirSync(runtimeDir, { recursive: true });
+
+// 0. 将运行时脚本复制到稳定目录 ~/.ledger-memory/runtime/codex/，彻底免疫 npx 临时目录清理与 trusted_hash 漂移
+const stableBridge = path.join(runtimeDir, "mcp-bridge.mjs");
+const stableHook = path.join(runtimeDir, "hook-dispatch.mjs");
+fs.copyFileSync(path.join(pkgRoot, "dist", "mcp-bridge.mjs"), stableBridge);
+fs.copyFileSync(path.join(pkgRoot, "dist", "hook-dispatch.mjs"), stableHook);
+fs.writeFileSync(
+  path.join(runtimeDir, "manifest.json"),
+  JSON.stringify({ name: pkgMeta.name, version: pkgMeta.version, updatedAt: new Date().toISOString() }, null, 2) + "\n",
+  "utf8"
+);
+
+const bridgeScript = stableBridge.replace(/\\/g, "/");
+const hookScript = stableHook.replace(/\\/g, "/");
 
 if (!fs.existsSync(codexDir)) {
   fs.mkdirSync(codexDir, { recursive: true });
@@ -32,10 +47,9 @@ function writeAtomic(filePath, content) {
   fs.renameSync(tmp, filePath);
 }
 
-// 1. 备份既有配置至 ~/.ledger-memory/backups/codex/
-const homeDir = process.env.LEDGER_MEMORY_HOME?.trim() || path.join(os.homedir(), ".ledger-memory");
+// 1. 备份既有配置至统一目录 ~/.ledger-memory/plugin-backups/codex/（与记忆枢纽一键回滚对齐）
 const backupId = new Date().toISOString().replace(/[:.]/g, "-");
-const backupDir = path.join(homeDir, "backups", "codex", backupId);
+const backupDir = path.join(homeDir, "plugin-backups", "codex", backupId);
 const backedFiles = [];
 for (const fp of [cfgPath, hooksPath]) {
   if (fs.existsSync(fp)) {
@@ -77,7 +91,9 @@ hooksDoc.hooks = hooksDoc.hooks || {};
 for (const ev of ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PreCompact", "PostCompact", "Stop"]) {
   const list = Array.isArray(hooksDoc.hooks[ev]) ? hooksDoc.hooks[ev] : [];
   const filtered = list.filter((item) => !String(item?.command || "").includes("hook-dispatch.mjs"));
-  filtered.push({ command: `node "${hookScript}" --event=${ev}`, timeout: 8 });
+  const entry = { command: `node "${hookScript}" --event=${ev}`, timeout: 8 };
+  if (ev === "PreToolUse") entry.onFailure = "block";
+  filtered.push(entry);
   hooksDoc.hooks[ev] = filtered;
 }
 writeAtomic(hooksPath, JSON.stringify(hooksDoc, null, 2) + "\n");

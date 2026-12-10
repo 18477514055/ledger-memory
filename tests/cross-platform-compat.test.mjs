@@ -5,19 +5,28 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "lm-xcompat-home-"));
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lm-xcompat-proj-"));
 process.env.LEDGER_MEMORY_HOME = tmpHome;
 process.env.LEDGER_MEMORY_ISOLATE_LEGACY = "1";
 process.env.LEDGER_NO_DAEMON_BRIDGE = "1";
 
-const DSH_LIB = process.env.DSH_LEDGER_LIB_DIR || "";
-if (!DSH_LIB || !fs.existsSync(DSH_LIB)) {
-  console.log("⏭️ [SKIP] cross-platform-compat.test.mjs：未设置 DSH_LEDGER_LIB_DIR，跳过跨仓实盘裁判测试。");
+const dshCandidates = [
+  process.env.DSH_LEDGER_LIB_DIR || "",
+  path.resolve(__dirname, "../../dsh-ledger-memory/lib"),
+].filter(Boolean);
+const DSH_LIB = dshCandidates.find((p) => fs.existsSync(p)) || "";
+if (!DSH_LIB) {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   fs.rmSync(tmpHome, { recursive: true, force: true });
+  if (process.env.CI === "true") {
+    console.error("❌ [FAIL] CI 模式下未找到 DSH_LEDGER_LIB_DIR（或同级 ../dsh-ledger-memory/lib），禁止静默跳过跨平台互操作测试！");
+    process.exit(1);
+  }
+  console.log("⏭️ [SKIP] cross-platform-compat.test.mjs：未设置 DSH_LEDGER_LIB_DIR，跳过跨仓实盘裁判测试。");
   process.exit(0);
 }
 const loadDsh = (f) => import(pathToFileURL(path.join(DSH_LIB, f)).href);

@@ -90,25 +90,41 @@ export function isUnderReal(baseDir, targetPath) {
 }
 
 /** 确保目录存在 */
-export function ensureDir(dirPath) {
-  fs.mkdirSync(dirPath, { recursive: true });
+export function ensureDir(dirPath, { mode } = {}) {
+  fs.mkdirSync(dirPath, mode !== undefined ? { recursive: true, mode } : { recursive: true });
 }
 
-/** 原子写入文件（先写临时文件再 rename，避免并发/崩溃半写损坏） */
-export function writeFileAtomic(filePath, content) {
+/** 原子写入文件（先写临时文件再 rename，异常必清理临时文件，支持 POSIX mode 权限） */
+export function writeFileAtomic(filePath, content, { mode } = {}) {
   ensureDir(path.dirname(filePath));
   const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
-  fs.writeFileSync(tmpPath, content, "utf8");
   try {
-    fs.renameSync(tmpPath, filePath);
-  } catch {
-    // Windows 下若目标文件被短时占用，降级覆盖写并清理临时文件
-    fs.writeFileSync(filePath, content, "utf8");
+    fs.writeFileSync(tmpPath, content, mode !== undefined ? { encoding: "utf8", mode } : "utf8");
     try {
-      fs.unlinkSync(tmpPath);
+      fs.renameSync(tmpPath, filePath);
+    } catch {
+      // Windows 下若目标文件被短时占用，降级覆盖写并清理临时文件
+      fs.writeFileSync(filePath, content, mode !== undefined ? { encoding: "utf8", mode } : "utf8");
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // 忽略清理失败
+      }
+    }
+    if (mode !== undefined && process.platform !== "win32") {
+      try {
+        fs.chmodSync(filePath, mode);
+      } catch {
+        // 忽略不支持 chmod 的文件系统
+      }
+    }
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
     } catch {
       // 忽略清理失败
     }
+    throw err;
   }
 }
 
@@ -122,9 +138,9 @@ export function readJsonSafe(filePath, fallback = null) {
   }
 }
 
-/** 安全写入 JSON 文件（原子写） */
-export function writeJsonAtomic(filePath, data) {
-  writeFileAtomic(filePath, JSON.stringify(data, null, 2) + "\n");
+/** 安全写入 JSON 文件（原子写，支持 mode 权限） */
+export function writeJsonAtomic(filePath, data, opts = {}) {
+  writeFileAtomic(filePath, JSON.stringify(data, null, 2) + "\n", opts);
 }
 
 /** 安全读取文本文件，不存在返回 null */
@@ -156,6 +172,22 @@ export function getLedgerMemoryHome() {
 /** 向后兼容导出名：供 core 内部各模块共享统一数据目录 */
 export function getPluginDataDir() {
   return getLedgerMemoryHome();
+}
+
+/** 统一跨平台插件配置备份根目录（~/.ledger-memory/plugin-backups/） */
+export function getPluginBackupRoot() {
+  const dir = path.join(getLedgerMemoryHome(), "plugin-backups");
+  ensureDir(dir);
+  return dir;
+}
+
+/** 统一跨平台稳定运行时目录（~/.ledger-memory/runtime/<platform>/，免疫 npx 瞬时路径销毁） */
+export function getRuntimeRoot(platform = "") {
+  const base = path.join(getLedgerMemoryHome(), "runtime");
+  const safe = String(platform || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
+  const dir = safe ? path.join(base, safe) : base;
+  ensureDir(dir);
+  return dir;
 }
 
 /**
@@ -192,59 +224,144 @@ export function normalizeSessionKey(conversationId, platform = null) {
   return p ? `${p}:${cid}` : cid;
 }
 
+const SLEEP_BUF = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+
+function sleepSyncSafe(ms) {
+  const clamped = Math.max(1, Math.min(200, Math.floor(ms)));
+  if (SLEEP_BUF && typeof Atomics?.wait === "function") {
+    Atomics.wait(SLEEP_BUF, 0, 0, clamped);
+    return;
+  }
+  const waitUntil = Date.now() + clamped;
+  while (Date.now() < waitUntil) {
+    // 极端环境回退
+  }
+}
+
+function tryAcquireLockFile(lockPath, staleMs) {
+  try {
+    const fd = fs.openSync(lockPath, "wx");
+    try {
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }));
+    } finally {
+      fs.closeSync(fd);
+    }
+    return { acquired: true, fatal: null };
+  } catch (err) {
+    if (err?.code !== "EEXIST") {
+      return { acquired: false, fatal: err };
+    }
+    try {
+      const stat = fs.statSync(lockPath);
+      if (Date.now() - stat.mtimeMs > staleMs) {
+        fs.unlinkSync(lockPath);
+      }
+    } catch {
+      // 锁已被其他进程释放，下一轮重试
+    }
+    return { acquired: false, fatal: null };
+  }
+}
+
+function releaseLockFile(lockPath) {
+  try {
+    fs.unlinkSync(lockPath);
+  } catch {
+    // 忽略释放失败
+  }
+}
+
 /**
- * 轻量跨进程文件互斥锁（用于多 Agent 并发写全局状态文件时串行化，自动清理陈旧死锁）
+ * 轻量跨进程文件互斥锁（同步版，默认 fail-closed：超时抛出 LOCK_TIMEOUT，使用 Atomics.wait 零 CPU 空转）
  * @param {string} lockName
  * @param {() => any} fn
- * @param {{ timeoutMs?: number, staleMs?: number }} [opts]
+ * @param {{ timeoutMs?: number, staleMs?: number, failOpen?: boolean }} [opts]
  */
-export function withFileLock(lockName, fn, { timeoutMs = 1500, staleMs = 15000 } = {}) {
+export function withFileLock(lockName, fn, { timeoutMs = 1500, staleMs = 15000, failOpen = false } = {}) {
   const safeName = String(lockName || "global").replace(/[^a-zA-Z0-9_.-]/g, "_");
   const lockDir = path.join(getLedgerMemoryHome(), ".locks");
   ensureDir(lockDir);
   const lockPath = path.join(lockDir, `${safeName}.lock`);
   const deadline = Date.now() + timeoutMs;
   let acquired = false;
+  let fatalErr = null;
 
   while (Date.now() <= deadline) {
-    try {
-      const fd = fs.openSync(lockPath, "wx");
-      try {
-        fs.writeSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }));
-      } finally {
-        fs.closeSync(fd);
-      }
+    const attempt = tryAcquireLockFile(lockPath, staleMs);
+    if (attempt.acquired) {
       acquired = true;
       break;
-    } catch (err) {
-      if (err?.code !== "EEXIST") break;
-      try {
-        const stat = fs.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > staleMs) {
-          fs.unlinkSync(lockPath);
-          continue;
-        }
-      } catch {
-        continue;
-      }
-      // 极短自旋等待（同步原语，仅几毫秒竞争期）
-      const waitUntil = Date.now() + 15;
-      while (Date.now() < waitUntil) {
-        // spin
-      }
     }
+    if (attempt.fatal) {
+      fatalErr = attempt.fatal;
+      break;
+    }
+    const jitter = 8 + Math.floor(Math.random() * 14);
+    sleepSyncSafe(jitter);
+  }
+
+  if (!acquired && !failOpen) {
+    const err = new Error(
+      fatalErr
+        ? `文件锁 [${safeName}] 获取异常：${fatalErr.message}`
+        : `文件锁 [${safeName}] 获取超时（>${timeoutMs}ms），为防多端竞态覆盖已中止写入，请稍后重试。`
+    );
+    err.code = "LOCK_TIMEOUT";
+    throw err;
   }
 
   try {
     return fn();
   } finally {
-    if (acquired) {
-      try {
-        fs.unlinkSync(lockPath);
-      } catch {
-        // 忽略释放失败
-      }
+    if (acquired) releaseLockFile(lockPath);
+  }
+}
+
+/**
+ * 异步非阻塞跨进程文件互斥锁（供 Daemon HTTP/MCP 路径使用，采用指数退避 setTimeout 绝不冻结事件循环）
+ * @param {string} lockName
+ * @param {() => Promise<any> | any} fn
+ * @param {{ timeoutMs?: number, staleMs?: number, failOpen?: boolean }} [opts]
+ */
+export async function withFileLockAsync(lockName, fn, { timeoutMs = 2000, staleMs = 15000, failOpen = false } = {}) {
+  const safeName = String(lockName || "global").replace(/[^a-zA-Z0-9_.-]/g, "_");
+  const lockDir = path.join(getLedgerMemoryHome(), ".locks");
+  ensureDir(lockDir);
+  const lockPath = path.join(lockDir, `${safeName}.lock`);
+  const deadline = Date.now() + timeoutMs;
+  let acquired = false;
+  let fatalErr = null;
+  let delay = 10;
+
+  while (Date.now() <= deadline) {
+    const attempt = tryAcquireLockFile(lockPath, staleMs);
+    if (attempt.acquired) {
+      acquired = true;
+      break;
     }
+    if (attempt.fatal) {
+      fatalErr = attempt.fatal;
+      break;
+    }
+    const jitter = Math.floor(Math.random() * 12);
+    await new Promise((resolve) => setTimeout(resolve, Math.min(delay + jitter, 80)));
+    delay = Math.min(delay * 2, 60);
+  }
+
+  if (!acquired && !failOpen) {
+    const err = new Error(
+      fatalErr
+        ? `异步文件锁 [${safeName}] 获取异常：${fatalErr.message}`
+        : `异步文件锁 [${safeName}] 获取超时（>${timeoutMs}ms），为防多端竞态覆盖已中止写入，请稍后重试。`
+    );
+    err.code = "LOCK_TIMEOUT";
+    throw err;
+  }
+
+  try {
+    return await fn();
+  } finally {
+    if (acquired) releaseLockFile(lockPath);
   }
 }
 

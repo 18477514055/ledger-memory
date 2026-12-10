@@ -7,9 +7,10 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { formatLocalTime, getLedgerMemoryHome, ensureDir } from "@ledger-memory/core";
+import { formatLocalTime, getLedgerMemoryHome, ensureDir, withFileLock } from "@ledger-memory/core";
 
 const MAX_BYTES = 4 * 1024 * 1024;
+let auditCache = { filePath: "", mtimeMs: -1, size: -1, parsed: [] };
 
 export function toolUsageLogPath() {
   return path.join(getLedgerMemoryHome(), "tool-usage.jsonl");
@@ -17,15 +18,23 @@ export function toolUsageLogPath() {
 
 function rotateIfNeeded(filePath) {
   try {
-    if (fs.existsSync(filePath) && fs.statSync(filePath).size > MAX_BYTES) {
-      const prev = filePath.replace(/\.jsonl$/, ".prev.jsonl");
-      try {
-        if (fs.existsSync(prev)) fs.unlinkSync(prev);
-      } catch {
-        // 忽略
-      }
-      fs.renameSync(filePath, prev);
-    }
+    if (!fs.existsSync(filePath) || fs.statSync(filePath).size <= MAX_BYTES) return;
+    withFileLock(
+      "audit-log-rotate",
+      () => {
+        if (fs.existsSync(filePath) && fs.statSync(filePath).size > MAX_BYTES) {
+          const prev = filePath.replace(/\.jsonl$/, ".prev.jsonl");
+          try {
+            if (fs.existsSync(prev)) fs.unlinkSync(prev);
+          } catch {
+            // 忽略
+          }
+          fs.renameSync(filePath, prev);
+          auditCache = { filePath: "", mtimeMs: -1, size: -1, parsed: [] };
+        }
+      },
+      { timeoutMs: 250, failOpen: true }
+    );
   } catch {
     // 忽略轮转异常
   }
@@ -87,15 +96,22 @@ export function queryToolUsage({
       stats: { byPlatform: {}, byTool: {}, blockedCount: 0, errorCount: 0 },
     };
   }
-  const raw = fs.readFileSync(filePath, "utf8");
-  const lines = raw.split(/\r?\n/).filter(Boolean);
-  const all = [];
-  for (let i = lines.length - 1; i >= 0; i--) {
-    try {
-      all.push(JSON.parse(lines[i]));
-    } catch {
-      // 跳过损坏行
+  const st = fs.statSync(filePath);
+  let all;
+  if (auditCache.filePath === filePath && auditCache.mtimeMs === st.mtimeMs && auditCache.size === st.size) {
+    all = auditCache.parsed;
+  } else {
+    const raw = fs.readFileSync(filePath, "utf8");
+    const lines = raw.split(/\r?\n/).filter(Boolean);
+    all = [];
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        all.push(JSON.parse(lines[i]));
+      } catch {
+        // 跳过损坏行
+      }
     }
+    auditCache = { filePath, mtimeMs: st.mtimeMs, size: st.size, parsed: all };
   }
 
   const byPlatform = {};
@@ -143,10 +159,14 @@ export function queryToolUsage({
   };
 }
 
-/** 导出工具流水为 CSV 文本 */
+/** 导出工具流水为 CSV 文本（含防 Excel/WPS 公式注入转义） */
 export function exportToolUsageCsv(filter = {}) {
   const res = queryToolUsage({ ...filter, limit: 500 });
-  const esc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+  const esc = (v) => {
+    let s = String(v ?? "");
+    if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+    return `"${s.replace(/"/g, '""')}"`;
+  };
   const header = "时间,平台,来源,工具/事件,项目路径,耗时(ms),状态,拦截,摘要,错误";
   const rows = res.items.map((r) =>
     [

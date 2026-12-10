@@ -1,5 +1,12 @@
 (() => {
-  const token = window.__LEDGER_DAEMON_TOKEN__ || new URLSearchParams(location.search).get("token") || "";
+  const esc = (v) =>
+    String(v ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+
   const state = {
     theme: localStorage.getItem("ledger_core_theme") || "light",
     activeTab: "plugins",
@@ -41,11 +48,11 @@
   async function api(url, opts = {}) {
     const headers = {
       Accept: "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(opts.body ? { "Content-Type": "application/json" } : {}),
     };
     const res = await fetch(url, {
       method: opts.method || "GET",
+      credentials: "same-origin",
       headers,
       body: opts.body ? JSON.stringify(opts.body) : undefined,
     });
@@ -165,10 +172,10 @@
     if (!pData) return;
     const sum = pData.summary;
     $("pluginSummaryGrid").innerHTML = `
-      <div class="stat-card"><div class="stat-label">本机探测到宿主</div><div class="stat-value">${sum.hostsDetected} / ${sum.totalPlatforms}</div></div>
-      <div class="stat-card"><div class="stat-label">已安装本地插件</div><div class="stat-value">${sum.installedCount}</div></div>
-      <div class="stat-card"><div class="stat-label">跨平台已登记项目</div><div class="stat-value">${state.projects.length}</div></div>
-      <div class="stat-card"><div class="stat-label">早于本软件自动发现</div><div class="stat-value">${sum.preExistingDiscovered}</div></div>
+      <div class="stat-card"><div class="stat-label">本机探测到宿主</div><div class="stat-value">${esc(sum.hostsDetected)} / ${esc(sum.totalPlatforms)}</div></div>
+      <div class="stat-card"><div class="stat-label">已安装本地插件</div><div class="stat-value">${esc(sum.installedCount)}</div></div>
+      <div class="stat-card"><div class="stat-label">跨平台已登记项目</div><div class="stat-value">${esc(state.projects.length)}</div></div>
+      <div class="stat-card"><div class="stat-label">早于本软件自动发现</div><div class="stat-value">${esc(sum.preExistingDiscovered)}</div></div>
     `;
 
     const banner = $("preExistingBanner");
@@ -194,16 +201,16 @@
       card.innerHTML = `
         <div class="plugin-head">
           <div>
-            <div class="plugin-name">${p.name}</div>
-            <div class="plugin-pkg">${p.packageName} · Phase ${p.phase}</div>
+            <div class="plugin-name">${esc(p.name)}</div>
+            <div class="plugin-pkg">${esc(p.packageName)} · Phase ${esc(p.phase)}</div>
           </div>
-          <span class="tag ${tagClass}">${statusText}</span>
+          <span class="tag ${esc(tagClass)}">${esc(statusText)}</span>
         </div>
-        <div class="muted">${p.description}</div>
+        <div class="muted">${esc(p.description)}</div>
         <div class="plugin-meta">
-          <div>宿主目录：<code>${p.hostPath || "-"}</code> (${p.hostDetected ? "已检出" : "未安装宿主"})</div>
-          ${p.installed ? `<div>插件位置：<code>${p.installPath}</code>${p.isLink ? " (Junction/软链)" : ""}</div>` : ""}
-          ${p.installed ? `<div>版本：<code>v${p.version || "3.0.0"}</code> · V4 协议：<code>${p.protocolV4Supported ? "支持" : "旧版V3"}</code> · Daemon 协同：<code>${p.daemonBridgeSupported ? "已接入" : "未接入"}</code></div>` : ""}
+          <div>宿主目录：<code>${esc(p.hostPath || "-")}</code> (${p.hostDetected ? "已检出" : "未安装宿主"})</div>
+          ${p.installed ? `<div>插件位置：<code>${esc(p.installPath)}</code>${p.isLink ? " (Junction/软链)" : ""}</div>` : ""}
+          ${p.installed ? `<div>版本：<code>v${esc(p.version || "3.0.0")}</code> · V4 协议：<code>${p.protocolV4Supported ? "支持" : "旧版V3"}</code> · Daemon 协同：<code>${p.daemonBridgeSupported ? "已接入" : "未接入"}</code></div>` : ""}
         </div>
         <div class="plugin-actions">
           <label class="switch-wrap">
@@ -270,7 +277,7 @@
               platform: p.id,
               mcpEndpoint: state.daemon.mcpEndpoint,
               hookEndpoint: state.daemon.hookEndpoint,
-              authorizationHeader: `Bearer ${token}`,
+              authorizationHeader: "Bearer <从 ~/.ledger-memory/daemon.json 的 token 字段获取>",
               installPath: p.installPath,
             },
             null,
@@ -318,7 +325,7 @@
       const row = document.createElement("div");
       row.className = "list-row";
       row.tabIndex = 0;
-      row.innerHTML = `<div class="list-row-title">${item.title || item.key || state.boardKind}</div><div class="list-row-sub">${item.key || ""} ${item.status ? "· " + item.status : ""}</div>`;
+      row.innerHTML = `<div class="list-row-title">${esc(item.title || item.key || state.boardKind)}</div><div class="list-row-sub">${esc(item.key || "")} ${item.status ? "· " + esc(item.status) : ""}</div>`;
       row.onclick = () => openBoardItem(item.key || null, row);
       row.onkeydown = (e) => { if (e.key === "Enter") openBoardItem(item.key || null, row); };
       listEl.appendChild(row);
@@ -395,7 +402,7 @@
       for (const f of files) {
         const row = document.createElement("div");
         row.className = "list-row";
-        row.innerHTML = `<div class="list-row-title">${f.name}</div><div class="list-row-sub">${f.period || ""} · ${f.size || 0} B</div>`;
+        row.innerHTML = `<div class="list-row-title">${esc(f.name)}</div><div class="list-row-sub">${esc(f.period || "")} · ${esc(f.size || 0)} B</div>`;
         row.onclick = async () => {
           const doc = await api(`/api/board/readonly-file?projectRoot=${encodeURIComponent(state.currentProject)}&relPath=${encodeURIComponent(f.relPath)}`);
           viewer.textContent = doc.content || JSON.stringify(doc, null, 2);
@@ -413,7 +420,7 @@
       for (const f of all) {
         const row = document.createElement("div");
         row.className = "list-row";
-        row.innerHTML = `<div class="list-row-title">${f.name}</div><div class="list-row-sub">${f.kind || ""} · ${f.relPath}</div>`;
+        row.innerHTML = `<div class="list-row-title">${esc(f.name)}</div><div class="list-row-sub">${esc(f.kind || "")} · ${esc(f.relPath)}</div>`;
         row.onclick = async () => {
           const doc = await api(`/api/board/readonly-file?projectRoot=${encodeURIComponent(state.currentProject)}&relPath=${encodeURIComponent(f.relPath)}`);
           viewer.textContent = doc.content || JSON.stringify(doc, null, 2);
@@ -428,7 +435,7 @@
       );
       const entries = res.entries || res.items || [];
       viewer.textContent = entries.map((e) => (typeof e === "string" ? e : e.line || JSON.stringify(e))).join("\n") || "（无匹配日志）";
-      listEl.innerHTML = `<div class="muted" style="padding:10px;">共返回 ${entries.length} 条记录（视图：${view}）</div>`;
+      listEl.innerHTML = `<div class="muted" style="padding:10px;">共返回 ${esc(entries.length)} 条记录（视图：${esc(view)}）</div>`;
     } else if (state.historyView === "shadowed") {
       const res = await api("/api/board/shadowed");
       viewer.textContent = JSON.stringify(res, null, 2);
@@ -453,9 +460,16 @@
     for (const p of props) {
       const card = document.createElement("div");
       card.className = "surface-block";
+      const bodyText = [
+        p.title ? `标题：${p.title}` : "",
+        p.content || p.proposedText || p.summary || "",
+        p.rationale ? `理由：${p.rationale}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
       card.innerHTML = `
-        <div><strong>${p.id}</strong> · 状态：${p.status} · ${p.createdAt || ""}</div>
-        <pre class="mono-box" style="margin:8px 0;">${p.proposedText || p.summary || ""}</pre>
+        <div><strong>${esc(p.id)}</strong> · 状态：${esc(p.status)} · ${esc(p.createdAt || "")}</div>
+        <pre class="mono-box" style="margin:8px 0;">${esc(bodyText)}</pre>
         <div class="btn-group">
           <button class="btn btn-primary" data-ok="1">批准写入</button>
           <button class="btn" data-ok="0">拒绝</button>
@@ -487,10 +501,10 @@
       const st = data.stats || {};
       const topTool = Object.entries(st.byTool || {})[0];
       $("auditSummaryGrid").innerHTML = `
-        <div class="stat-card"><div class="stat-label">累计记录总数</div><div class="stat-value">${data.totalAll || 0}</div></div>
-        <div class="stat-card"><div class="stat-label">当前筛选命中</div><div class="stat-value">${data.total || 0}</div></div>
-        <div class="stat-card"><div class="stat-label">安全拦截 / 追回次数</div><div class="stat-value">${st.blockedCount || 0}</div></div>
-        <div class="stat-card"><div class="stat-label">最常用工具</div><div class="stat-value" style="font-size:16px;">${topTool ? `${topTool[0]} (${topTool[1]})` : "暂无"}</div></div>
+        <div class="stat-card"><div class="stat-label">累计记录总数</div><div class="stat-value">${esc(data.totalAll || 0)}</div></div>
+        <div class="stat-card"><div class="stat-label">当前筛选命中</div><div class="stat-value">${esc(data.total || 0)}</div></div>
+        <div class="stat-card"><div class="stat-label">安全拦截 / 追回次数</div><div class="stat-value">${esc(st.blockedCount || 0)}</div></div>
+        <div class="stat-card"><div class="stat-label">最常用工具</div><div class="stat-value" style="font-size:16px;">${topTool ? `${esc(topTool[0])} (${esc(topTool[1])})` : "暂无"}</div></div>
       `;
       const tbody = $("auditTableBody");
       tbody.innerHTML = "";
@@ -506,12 +520,12 @@
             ? `<span class="tag tag-ok">成功</span>`
             : `<span class="tag tag-danger">失败</span>`;
         tr.innerHTML = `
-          <td>${r.time}</td>
-          <td><code>${r.platform}</code></td>
-          <td>${r.source}</td>
-          <td><strong>${r.tool}</strong></td>
+          <td>${esc(r.time)}</td>
+          <td><code>${esc(r.platform)}</code></td>
+          <td>${esc(r.source)}</td>
+          <td><strong>${esc(r.tool)}</strong></td>
           <td>${stTag}</td>
-          <td>${r.error || r.summary || r.projectRoot || "-"}</td>
+          <td>${esc(r.error || r.summary || r.projectRoot || "-")}</td>
         `;
         tbody.appendChild(tr);
       }
@@ -579,23 +593,23 @@
 
       if (spec.kind === "boolean") {
         const isOn = Boolean(val);
-        inputHtml = `<select class="fluent-select" data-skey="${spec.key}" data-skind="boolean"><option value="true" ${isOn ? "selected" : ""}>开启</option><option value="false" ${!isOn ? "selected" : ""}>关闭</option></select>`;
+        inputHtml = `<select class="fluent-select" data-skey="${esc(spec.key)}" data-skind="boolean"><option value="true" ${isOn ? "selected" : ""}>开启</option><option value="false" ${!isOn ? "selected" : ""}>关闭</option></select>`;
       } else if (spec.kind === "choice" && Array.isArray(spec.options)) {
-        inputHtml = `<select class="fluent-select" data-skey="${spec.key}" data-skind="choice">${spec.options.map((o) => `<option value="${o.value}" ${val === o.value ? "selected" : ""}>${o.label}</option>`).join("")}</select>`;
+        inputHtml = `<select class="fluent-select" data-skey="${esc(spec.key)}" data-skind="choice">${spec.options.map((o) => `<option value="${esc(o.value)}" ${val === o.value ? "selected" : ""}>${esc(o.label)}</option>`).join("")}</select>`;
       } else if (spec.kind === "tiers") {
         const str = Array.isArray(val) ? val.join(", ") : String(val || "0.3, 0.5, 0.7");
-        inputHtml = `<input type="text" class="fluent-input" data-skey="${spec.key}" data-skind="tiers" value="${str}" />`;
+        inputHtml = `<input type="text" class="fluent-input" data-skey="${esc(spec.key)}" data-skind="tiers" value="${esc(str)}" />`;
       } else if (spec.kind === "logLevels") {
         const obj = val && typeof val === "object" ? val : { L0: true, L1: true, L2: true, L3: false, L4: true };
-        inputHtml = `<div class="log-levels-grid" data-skey="${spec.key}" data-skind="logLevels">${["L0", "L1", "L2", "L3", "L4"].map((lv) => `<label class="check-inline"><input type="checkbox" data-lv="${lv}" ${obj[lv] ? "checked" : ""} /> ${lv}</label>`).join("")}</div>`;
+        inputHtml = `<div class="log-levels-grid" data-skey="${esc(spec.key)}" data-skind="logLevels">${["L0", "L1", "L2", "L3", "L4"].map((lv) => `<label class="check-inline"><input type="checkbox" data-lv="${lv}" ${obj[lv] ? "checked" : ""} /> ${lv}</label>`).join("")}</div>`;
       } else {
-        inputHtml = `<input type="number" class="fluent-input" data-skey="${spec.key}" data-skind="number" value="${val ?? spec.default ?? ""}" step="${spec.step || 1}" />`;
+        inputHtml = `<input type="number" class="fluent-input" data-skey="${esc(spec.key)}" data-skind="number" value="${esc(val ?? spec.default ?? "")}" step="${esc(spec.step || 1)}" />`;
       }
 
       const scopeTag = spec.exclusive
         ? `<span class="tag tag-brand">平台专属</span>`
         : `<span class="tag tag-muted">通用 · DSH 基准</span>`;
-      div.innerHTML = `<div class="setting-head-row"><label>${spec.label} <span class="setting-key">(${spec.key})</span></label>${scopeTag}</div>${inputHtml}<div class="muted">${spec.hint || ""}</div>`;
+      div.innerHTML = `<div class="setting-head-row"><label>${esc(spec.label)} <span class="setting-key">(${esc(spec.key)})</span></label>${scopeTag}</div>${inputHtml}<div class="muted">${esc(spec.hint || "")}</div>`;
       form.appendChild(div);
     }
   }
@@ -631,15 +645,18 @@
 
     for (const prod of eco.products) {
       const chk = checkById.get(prod.id);
+      const localVerLabel = prod.localVersion ? `v${esc(prod.localVersion)}` : "未安装";
       const badge = chk
         ? chk.status === "update_available"
-          ? `<span class="tag tag-warn">有新版本 v${chk.remoteVersion}</span>`
+          ? `<span class="tag tag-warn">有新版本 v${esc(chk.remoteVersion)}</span>`
           : chk.status === "up_to_date"
-            ? `<span class="tag tag-ok">已是最新 v${chk.remoteVersion}</span>`
-            : chk.status === "not_published_yet"
-              ? `<span class="tag tag-muted">本地开发版 v${prod.localVersion}</span>`
-              : `<span class="tag tag-muted">远端暂不可达</span>`
-        : `<span class="tag tag-muted">本地 v${prod.localVersion}</span>`;
+            ? `<span class="tag tag-ok">已是最新 v${esc(chk.remoteVersion)}</span>`
+            : chk.status === "not_installed"
+              ? `<span class="tag tag-muted">未安装 · 最新 v${esc(chk.remoteVersion)}</span>`
+              : chk.status === "not_published_yet"
+                ? `<span class="tag tag-muted">本地开发版 ${localVerLabel}</span>`
+                : `<span class="tag tag-muted">远端暂不可达</span>`
+        : `<span class="tag tag-muted">本地 ${localVerLabel}</span>`;
 
       const cmd = prod.npmPackage
         ? (mirror.cliFlag
@@ -654,18 +671,18 @@
       card.innerHTML = `
         <div class="plugin-head">
           <div>
-            <div class="plugin-name">${prod.name}</div>
-            <div class="plugin-pkg">${prod.role}</div>
+            <div class="plugin-name">${esc(prod.name)}</div>
+            <div class="plugin-pkg">${esc(prod.role)}</div>
           </div>
           ${badge}
         </div>
-        <div class="muted">${prod.description}</div>
+        <div class="muted">${esc(prod.description)}</div>
         <div class="plugin-meta">
-          <div>${cmdLabel}：<code>${cmd}</code></div>
+          <div>${esc(cmdLabel)}：<code>${esc(cmd)}</code></div>
         </div>
         <div class="plugin-actions">
           <div class="btn-group">
-            <button class="btn btn-copy-cmd">${copyBtnLabel}</button>
+            <button class="btn btn-copy-cmd">${esc(copyBtnLabel)}</button>
             <button class="btn btn-open-repo">${prod.npmPackage ? "插件仓库" : "GitHub Releases"}</button>
           </div>
         </div>
@@ -701,7 +718,7 @@
       const row = document.createElement("div");
       row.className = "list-row";
       row.tabIndex = 0;
-      row.innerHTML = `<div class="list-row-title">${c.label}</div><div class="list-row-sub">${c.hint}</div>`;
+      row.innerHTML = `<div class="list-row-title">${esc(c.label)}</div><div class="list-row-sub">${esc(c.hint)}</div>`;
       const go = () => {
         $("paletteOverlay").classList.add("hidden");
         c.run();
@@ -827,8 +844,8 @@
   $("btnExportAuditCsv").onclick = () => {
     const p = $("auditPlatformFilter").value;
     const q = $("auditQueryInput").value.trim();
-    const url = `/api/audit/export?token=${encodeURIComponent(token)}&platform=${encodeURIComponent(p)}&query=${encodeURIComponent(q)}`;
-    window.open(url, "_blank");
+    const url = `/api/audit/export?platform=${encodeURIComponent(p)}&query=${encodeURIComponent(q)}`;
+    window.open(url, "_blank", "noopener");
   };
 
   document.querySelectorAll("#settingsPageTabs .chip").forEach((c) => {

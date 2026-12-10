@@ -1,6 +1,6 @@
 {
   "name": "pi-ledger-memory",
-  "version": "3.0.1",
+  "version": "3.0.3",
   "description": "项目台账（Ledger Memory for Pi Coding Agent）—— 零依赖自包含 Pi 原生 TypeScript 扩展，提供核心台账工具、/ledger 斜杠命令、PRINCIPLES.md 物理拦截与 V4/V3 双向兼容。",
   "keywords": [
     "pi",
@@ -29,6 +29,6 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.12.0"
   }
 }
