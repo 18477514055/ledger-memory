@@ -27,6 +27,37 @@ export const FILE_ANCHOR_WEIGHTS = {
 
 const SIZE_BUDGET_BYTES = 125 * 1024; // D79: 125KB 预算上限
 const MAX_SCAN_FILES = 300;
+/**
+ * ★ 每个记忆面（area）各自一份扫描预算 —— 不再让"先到先得"的全局配额把后面的面饿死。
+ *
+ *   病（2026-12-16 实测，DSH 侧 D403 的同型缺陷）：旧实现只有一个全局 MAX_SCAN_FILES=300，
+ *   而 roots 的顺序是 decisions → goals → lessons → handoff → extensions → stash → archive → docs；
+ *   本机 DSH 项目实测 decisions 已有 379 份 ⇒ 前 300 份全部来自 decisions，
+ *   其余 7 个面（goals/lessons/handoff/extensions/stash/archive/docs）一份都扫不到（全是 0）。
+ *   后果：anchorFiles / renderSurfaceMap 的候选池里根本没有决策卡以外的任何材料
+ *   ⇒ 注入里的「文件锚定」永远只列 decisions，docs 与教训/目标材料对模型不可见。
+ *
+ *   修：按 area 独立配额（单面仍然有界，不会读爆内存）；面与面之间互不挤占。
+ *   面内按文件名排序后截断 ⇒ 结果确定、不依赖文件系统返回顺序。
+ */
+export const SCAN_BUDGET_BY_AREA = Object.freeze({
+  decisions: 800,
+  lessons: 400,
+  goals: 200,
+  handoff: 100,
+  extensions: 100,
+  archive: 800,
+  stash: 400,
+  docs: 400,
+});
+/** 未登记的 area 用这个默认预算（仍是单面有界） */
+const DEFAULT_AREA_BUDGET = MAX_SCAN_FILES;
+
+/** 取某个 area 的扫描预算 */
+export function scanBudgetOfArea(area) {
+  const n = SCAN_BUDGET_BY_AREA[area];
+  return typeof n === "number" && n > 0 ? n : DEFAULT_AREA_BUDGET;
+}
 
 /** 维度 1：一手度（仅认显式标注，未标注返回 null 不惩罚） */
 export function evidenceLevelOf(text) {
@@ -96,7 +127,7 @@ export function ranksOf(values) {
   return out;
 }
 
-/** 扫描记忆面全部候选材料（受 MAX_SCAN_FILES 上限保护） */
+/** 扫描记忆面全部候选材料（每个 area 受各自预算保护，互不挤占） */
 export function scanMemorySurface(projectRoot) {
   const manifest = readManifest(projectRoot);
   if (!manifest) return [];
@@ -114,16 +145,19 @@ export function scanMemorySurface(projectRoot) {
   ].filter((r) => r.dir && fs.existsSync(r.dir));
 
   const files = [];
+  const areaCount = new Map();
   function walk(dir, area, depth = 0) {
-    if (files.length >= MAX_SCAN_FILES || depth > 5) return;
+    const budget = scanBudgetOfArea(area);
+    if ((areaCount.get(area) || 0) >= budget || depth > 5) return;
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
       return;
     }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const ent of entries) {
-      if (files.length >= MAX_SCAN_FILES) break;
+      if ((areaCount.get(area) || 0) >= budget) break;
       if (ent.name.startsWith(".") || ent.name === "node_modules") continue;
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) {
@@ -143,6 +177,7 @@ export function scanMemorySurface(projectRoot) {
             mtimeMs: stat.mtimeMs,
             text,
           });
+          areaCount.set(area, (areaCount.get(area) || 0) + 1);
         } catch {
           // 跳过不可读文件
         }
@@ -177,8 +212,9 @@ export function fileAnchorDims(file, allTextsJoined = "") {
 /**
  * 执行六维相对秩文件锚定排序（缺值不惩罚，同时支持当前聚焦文件加权）
  */
-export function anchorFiles(projectRoot, { focusFiles = [], limit = 12 } = {}) {
-  const items = scanMemorySurface(projectRoot);
+export function anchorFiles(projectRoot, { focusFiles = [], limit = 12, items: preScanned = null } = {}) {
+  // 允许调用方传入已扫描结果（renderSurfaceMap 需要同一份扫描同时用于排序与"各面候选数"）
+  const items = Array.isArray(preScanned) ? preScanned : scanMemorySurface(projectRoot);
   if (items.length === 0) return [];
 
   // 合并文本用于计算相互引用频次（限制总长度保证毫秒级）
@@ -227,15 +263,24 @@ export function anchorFiles(projectRoot, { focusFiles = [], limit = 12 } = {}) {
     };
   });
 
-  ranked.sort((a, b) => b.score - a.score);
+  // 同分按路径字典序 ⇒ 结果稳定（否则同一份库两次注入顺序可能不同）
+  ranked.sort((a, b) => b.score - a.score || (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
   return ranked.slice(0, Math.max(1, limit));
+}
+
+/** 统计各记忆面的候选份数（只数 scanMemorySurface 真正扫到的） */
+export function areaInventoryOf(items) {
+  const map = new Map();
+  for (const f of items || []) map.set(f.area, (map.get(f.area) || 0) + 1);
+  return Array.from(map.entries()).map(([area, count]) => ({ area, count }));
 }
 
 /**
  * 渲染六维记忆面材料地图与建议阅读顺序（注入给模型）
  */
 export function renderSurfaceMap(projectRoot, { focusFiles = [], limit = 8 } = {}) {
-  const anchored = anchorFiles(projectRoot, { focusFiles, limit });
+  const items = scanMemorySurface(projectRoot);
+  const anchored = anchorFiles(projectRoot, { focusFiles, limit, items });
   if (anchored.length === 0) return "";
 
   const lines = [
@@ -251,6 +296,17 @@ export function renderSurfaceMap(projectRoot, { focusFiles = [], limit = 8 } = {
     if (a.focusHit) tags.push("当前聚焦");
     const tagPart = tags.length > 0 ? ` [${tags.join(" · ")}]` : "";
     lines.push(`${i + 1}. \`${a.relPath}\`（${a.score} 分 · ${a.area}${tagPart}）— ${a.title}`);
+  }
+  // ★ 不能只给前 N 条就闭嘴：那只说"先看哪份"，不说"还有哪些面存在"。
+  //   旧实现（全局 300 先到先得）下这里实际只会有 decisions 一个面；
+  //   修好分层预算后把**每个被扫到的面各有多少份**如实报出来，模型才知道其余面存在、可去查。
+  const inv = areaInventoryOf(items);
+  if (inv.length > 0) {
+    lines.push(
+      `★ 候选面覆盖（共 ${items.length} 份）：${inv.map((x) => `${x.area} ${x.count}`).join(" · ")}。` +
+        `上面只按六维相对秩列出前 ${anchored.length} 条 —— **分数只决定顺序，不决定哪些面值得看**；` +
+        `其余面请用 \`ledger_search\` 搜、\`ledger_read\` 读原文。`
+    );
   }
   return lines.join("\n");
 }
