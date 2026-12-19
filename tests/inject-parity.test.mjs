@@ -144,9 +144,12 @@ test("压前不推进周期；无轨迹原生压后也能恢复，胶囊不互�
   core.executeTriage(cwd, {keep:["保留约束"], conversationId});
   core.recordCapsuleMatter(conversationId, {userQuote:"压前需求"});
   start();
-  const before = core.runHighFidelityCompaction({...input, projectRoot:cwd, source:"codex:pre-compact", tokensBefore:125000});
+  const alias = path.join(root, 'native-alias');
+  fs.symlinkSync(cwd,alias,process.platform === 'win32' ? 'junction' : 'dir');
+  const before = core.runHighFidelityCompaction({...input, projectRoot:alias, source:"codex:pre-compact", tokensBefore:125000});
   assert.equal(before.cycle.cycleCount, 0);
   assert.ok(before.capsuleArtifact.ok);
+  assert.equal(core.loadCycleState(conversationId).preProject, core.resolveRealSafe(cwd));
   const outMeta = {};
   const text = pre("", {forcePostCompact:true, outMeta});
   assert.ok(outMeta.justCompacted);

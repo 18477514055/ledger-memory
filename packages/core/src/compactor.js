@@ -18,6 +18,7 @@ import {
   getArchiveSubdir,
   getPluginDataDir,
   isUnderReal,
+  resolveRealSafe,
   readJsonSafe,
   writeFileAtomic,
   writeJsonAtomic,
@@ -433,6 +434,8 @@ export function runHighFidelityCompaction({
   platform = null,
 } = {}) {
   const cid = conversationId || "default";
+  // A pre-hook may see a symlink while the post-hook receives the resolved workspace.
+  if (projectRoot) projectRoot = resolveRealSafe(projectRoot);
   const manifest = projectRoot ? readManifest(projectRoot) : null;
   const settings = resolveEffectiveSettings(manifest, null, platform);
   const now = new Date();

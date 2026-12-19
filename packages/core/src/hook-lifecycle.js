@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { normalizePathKey } from './utils.js';
 import { formatLocalTime, getLedgerMemoryHome, isUnderReal, normalizeSessionKey, readJsonSafe, shaHex, withFileLock } from './utils.js';
 import { getSessionContext, isPluginInstallDir, readManifest, recordSessionContext, resolveProjectPaths, resolveProjectRoot } from './project.js';
 import { buildPreInvocationInjection, buildSessionStartInjection, loadSessionState, markFileModified, markLedgerProgress, markMemoryQueried, saveSessionState } from './injection.js';
@@ -238,7 +239,7 @@ function dispatch(event, payload, context, audit) {
     const targetId = args.conversationId || args.sessionId;
     const targetRoot = args.projectRoot || args.root;
     if ((!targetId || targetId === sessionKey || targetId === rawCid) &&
-        (!targetRoot || path.relative(projectRoot, path.resolve(cwd, targetRoot)) === '')) {
+         (!targetRoot || normalizePathKey(projectRoot) === normalizePathKey(path.resolve(cwd, targetRoot)))) {
       markLedgerProgress(sessionKey, { kind: writesActive ? 'write' : triages ? 'triage' : 'log' });
     }
   }
