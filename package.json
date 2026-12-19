@@ -1,6 +1,6 @@
 {
   "name": "ledger-memory-monorepo",
-  "version": "3.0.0",
+  "version": "3.2.0",
   "private": true,
   "type": "module",
   "description": "Ledger Memory（台账记忆）跨平台统一主仓：共享零依赖 Core (@ledger-memory/core) + 本地按需自启 Daemon (@ledger-memory/daemon) + 独立 Web 看板与插件中心 + Electron 桌面管理器 + 无头 CLI。",

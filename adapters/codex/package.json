@@ -1,6 +1,6 @@
 {
   "name": "codex-ledger-memory",
-  "version": "3.0.2",
+  "version": "3.1.0",
   "description": "项目台账（Ledger Memory for Codex CLI）—— MCP Stdio 桥接器、10 个原生生命周期 Hooks 与 SKILL.md，支持 V5 动态回忆、净产出统计、压后恢复、收尾提醒和原则防误改，兼容 V4 与旧 DSH 台账。",
   "keywords": [
     "codex",

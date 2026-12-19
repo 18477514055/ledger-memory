@@ -10,7 +10,7 @@ import { backupPluginConfig } from "../../packages/daemon/src/plugin-discovery.j
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../..");
-const piPkg = readJsonSafe(path.join(__dirname, "package.json"), { version: "3.0.3" });
+const piPkg = readJsonSafe(path.join(__dirname, "package.json"), { version: "3.1.0" });
 const piAgentDir = process.env.PI_CODING_AGENT_DIR?.trim()
   ? path.resolve(process.env.PI_CODING_AGENT_DIR.trim())
   : path.join(os.homedir(), ".pi", "agent");

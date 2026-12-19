@@ -26,7 +26,7 @@ export const PROTOCOL_V4 = 4;
 export const PROTOCOL_V3 = 3;
 export const PROTOCOL_V2 = 2;
 
-export const CORE_VERSION = "3.0.0";
+export const CORE_VERSION = "3.2.0";
 
 /**
  * 在项目根目录探测实际存在的清单文件（优先 V4，回退 V3/V2）

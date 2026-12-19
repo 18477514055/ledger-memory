@@ -1,6 +1,6 @@
 {
   "name": "@ledger-memory/desktop",
-  "version": "3.0.0",
+  "version": "3.2.0",
   "private": true,
   "type": "module",
   "description": "记忆枢纽（Ledger Core）独立桌面控制台（Electron · Windows x64 / Linux）：Fluent 2 视觉、彻底解耦后台服务、全平台插件中心与全局看板。",
