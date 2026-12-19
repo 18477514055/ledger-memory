@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { agySource } from './agy-source.mjs';
 
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "lm-mut-home-"));
 const tmpProj = fs.mkdtempSync(path.join(os.tmpdir(), "lm-mut-proj-"));
@@ -12,8 +13,9 @@ process.env.LEDGER_MEMORY_HOME = tmpHome;
 process.env.LEDGER_MEMORY_ISOLATE_LEGACY = "1";
 
 const core = await import("../packages/core/src/index.js");
-const { dispatchUnifiedHook, startDaemon, localHttpRequest } = await import("../packages/daemon/src/index.js");
-const { tryDispatchAgyHookViaDaemon } = await import("../../01-工作环境/src/core/daemon-bridge.js");
+const { dispatchUnifiedHook, dispatchHookViaDaemon, startDaemon, localHttpRequest } = await import("../packages/daemon/src/index.js");
+process.env.LEDGER_NO_AUTO_DAEMON = '1';
+process.env.LEDGER_NO_DAEMON_BRIDGE = '0';
 
 let daemon = null;
 try {
@@ -61,9 +63,17 @@ try {
   daemon = null;
 
   // P5：Daemon 离线时，AGY Daemon 桥必须快速返回 fallback=true 触发内置 Core 优雅降级
-  const p5 = await tryDispatchAgyHookViaDaemon("SessionStart", { cwd: tmpProj }, { timeoutMs: 300 });
+  const p5 = await dispatchHookViaDaemon('SessionStart', { cwd:tmpProj }, { autoSpawn:false, requestTimeoutMs:300 });
   assert.equal(p5.ok, false);
   assert.equal(p5.fallback, true, "P5 Daemon 离线时必须触发优雅降级信号");
+  const bridge = agySource('core/daemon-bridge.js');
+  if (bridge) {
+    const { tryDispatchAgyHookViaDaemon } = await import(bridge);
+    const agy = await tryDispatchAgyHookViaDaemon('SessionStart', { cwd:tmpProj }, { timeoutMs:300 });
+    assert.equal(agy.ok, false);
+    assert.equal(agy.fallback, true);
+    console.log('PASS Antigravity offline fallback');
+  } else console.log('SKIP standalone Antigravity bridge: sibling checkout absent');
 
   console.log("✅ [PASS] mutation-probes.test.mjs 5/5 反向变异探针全部精准拦截（零假绿）");
 } finally {

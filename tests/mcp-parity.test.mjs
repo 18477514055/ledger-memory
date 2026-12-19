@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { agySource } from './agy-source.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "lm-mcp-parity-"));
 process.env.LEDGER_MEMORY_HOME = path.join(tmp, "data");
@@ -157,8 +158,8 @@ try {
   const core = await import("@ledger-memory/core");
   const daemon = await exercise(await import("../packages/daemon/src/mcp-factory.js"), core, "codex");
   // 主仓单独检出也可运行；同级存在独立端时，强制比较真实工具清单和 JSON Schema。
-  const agy = new URL("../../01-工作环境/src/mcp/server.js", import.meta.url);
-  if (fs.existsSync(agy)) {
+  const agy = agySource('mcp/server.js');
+  if (agy) {
     const pkg = JSON.parse(fs.readFileSync(new URL("../../package.json", agy), "utf8"));
     const standalone = await exercise(await import(agy), core, "antigravity", pkg.version);
     assert.deepEqual(standalone, daemon);

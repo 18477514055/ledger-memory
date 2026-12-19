@@ -24,6 +24,13 @@ jobs:
           repository: 18477514055/dsh-ledger-memory
           path: dsh-ledger-memory
 
+      - name: Checkout Antigravity adapter for bridge and MCP comparison
+        uses: actions/checkout@v4
+        with:
+          repository: 18477514055/agy-ledger-memory
+          path: agy-ledger-memory
+          persist-credentials: false
+
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
@@ -32,6 +39,10 @@ jobs:
       - name: Install dependencies
         working-directory: ledger-memory
         run: npm install --no-audit --no-fund
+
+      - name: Install Antigravity test dependencies
+        working-directory: agy-ledger-memory
+        run: npm install --ignore-scripts --no-audit --no-fund
 
       - name: Run public sanitization guard
         working-directory: ledger-memory
@@ -42,6 +53,7 @@ jobs:
         env:
           CI: "true"
           DSH_LEDGER_LIB_DIR: ${{ github.workspace }}/dsh-ledger-memory/lib
+          AGY_REPO_DIR: ${{ github.workspace }}/agy-ledger-memory
         run: npm test
 
       - name: Dry-run Codex & Pi adapter packaging + npm pack structure assertions
