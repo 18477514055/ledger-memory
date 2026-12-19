@@ -98,7 +98,7 @@ try {
   assert.equal((await call('ledger_lessons', { includeRetired: true })).count, 1);
   assert.equal((await call('ledger_search', { query: 'CrossPlatformSample', limit: 1 })).items.length, 1);
   assert.match((await call('ledger_read')).content, /CrossPlatformSample/);
-  assert.equal((await call('ledger_lock')).projectRoot, project);
+  assert.equal((await call('ledger_lock')).projectRoot, core.resolveRealSafe(project));
   assert.equal((await call('ledger_principles_access')).active, false);
   assert.equal((await call('ledger_propose_principle', { title: 'Proposal', content: 'Not applied' })).ok, true);
   assert.equal((await call('ledger_goals', { op: 'write', title: 'Goal' })).ok, true);

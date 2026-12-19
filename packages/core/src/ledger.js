@@ -18,6 +18,7 @@ import {
   readTextSafe,
   withFileLock,
   withProjectWriter,
+  resolveRealSafe,
   writeFileAtomic,
   writeJsonAtomic,
 } from "./utils.js";
@@ -946,6 +947,7 @@ function savePrincipleState(state) {
 
 /** 模型提议一条根本原则（绝不直接改 PRINCIPLES.md） */
 export function proposePrinciple(projectRoot, { title, content, rationale = "", conversationId = "unknown" } = {}) {
+  projectRoot = resolveRealSafe(projectRoot);
   const cleanContent = String(content || "").trim();
   const cleanTitle = String(title || "").trim();
   const cleanRationale = String(rationale || "").trim();
@@ -983,7 +985,8 @@ export function proposePrinciple(projectRoot, { title, content, rationale = "", 
 export function listPrincipleProposals(projectRoot = null) {
   const state = loadPrincipleState();
   if (!projectRoot) return state.proposals;
-  return state.proposals.filter((p) => p.projectRoot === projectRoot);
+  const canonical = resolveRealSafe(projectRoot);
+  return state.proposals.filter((p) => p.projectRoot === canonical);
 }
 
 /**
@@ -1028,6 +1031,8 @@ export function decidePrincipleProposal(proposalId, approve = true) {
  * 仅限 app-only 入口调用：使用者开启限时授权窗口（默认 10 分钟，单次消耗）
  */
 export function grantPrincipleAuthWindow(projectRoot, minutes = 10) {
+  // Hook paths are canonical. macOS may expose the same workspace as /var and /private/var.
+  projectRoot = resolveRealSafe(projectRoot);
   const state = loadPrincipleState();
   const expiresAt = Date.now() + Math.max(1, Math.min(60, Number(minutes) || 10)) * 60 * 1000;
   state.authWindows[projectRoot] = {
@@ -1046,6 +1051,7 @@ export function grantPrincipleAuthWindow(projectRoot, minutes = 10) {
 
 /** 查询当前项目是否有有效的原则修改授权窗口 */
 export function getPrincipleAuthStatus(projectRoot) {
+  projectRoot = resolveRealSafe(projectRoot);
   const state = loadPrincipleState();
   const win = state.authWindows[projectRoot];
   if (!win || win.remainingUses <= 0 || Date.now() > win.expiresAt) {
@@ -1064,6 +1070,7 @@ export function getPrincipleAuthStatus(projectRoot) {
  * 带授权窗口校验的 PRINCIPLES.md 写入（每次修改消耗一次授权）
  */
 export function writePrinciplesWithAuth(projectRoot, { content, conversationId = "unknown", bypassByUserApp = false }) {
+  projectRoot = resolveRealSafe(projectRoot);
   const manifest = readManifest(projectRoot);
   if (!manifest) throw new Error("项目尚未初始化台账。");
 

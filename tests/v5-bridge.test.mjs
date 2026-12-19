@@ -22,6 +22,14 @@ try {
   assert.equal(c.readCoreDocument(collision).raw,prior);
   const shared = path.join(dir,'parallel');
   c.initProjectLedger(shared);
+  const alias = path.join(dir, 'workspace-alias');
+  fs.symlinkSync(shared,alias,process.platform === 'win32' ? 'junction' : 'dir');
+  c.grantPrincipleAuthWindow(alias,1);
+  assert.equal(c.getPrincipleAuthStatus(shared).active,true);
+  assert.equal(c.getPrincipleAuthStatus(collision).active,false);
+  good(c.writePrinciplesWithAuth(shared,{content:'Synthetic fixture only'}));
+  assert.equal(c.getPrincipleAuthStatus(alias).active,false);
+  assert.equal(c.writePrinciplesWithAuth(alias,{content:'Must fail'}).unauthorized,true);
   const worker = `import {writeActiveLedger} from ${JSON.stringify(new URL('../packages/core/src/index.js',import.meta.url).href)};
     const [root,id] = process.argv.slice(1);
     for(let n=0;n<3;n++) if(!writeActiveLedger(root,{content:id+'-entry-'+n,conversationId:id}).ok) process.exit(1);`;
