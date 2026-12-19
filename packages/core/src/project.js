@@ -103,7 +103,7 @@ export function recordSessionContext(
       const now = Date.now();
       const rawCid = conversationId || "default";
       const key = normalizeSessionKey(rawCid, platform);
-      const prev = store.sessions?.[key] || store.sessions?.[rawCid] || {};
+      const prev = store.sessions?.[key] || {};
       const entry = {
         conversationId: rawCid,
         sessionKey: key,
@@ -136,8 +136,8 @@ export function getSessionContext(conversationId = null, platform = null) {
   const store = readJsonSafe(sessionContextFilePath(), { sessions: {}, lastActive: null });
   if (conversationId) {
     const key = normalizeSessionKey(conversationId, platform);
-    if (store.sessions?.[key]) return store.sessions[key];
-    if (store.sessions?.[conversationId]) return store.sessions[conversationId];
+    // A missing explicit session must not inherit the last user's project or transcript.
+    return store.sessions?.[key] || null;
   }
   return store.lastActive || null;
 }
@@ -343,7 +343,7 @@ export function resolveProjectRoot({ projectRoot, cwd, conversationId, platform 
 
   const targetCid = conversationId || ctx?.conversationId;
   if (targetCid) {
-    const lock = getSessionLock(normalizeSessionKey(targetCid, platform)) || getSessionLock(targetCid);
+    const lock = getSessionLock(normalizeSessionKey(targetCid, platform));
     if (lock?.projectRoot) {
       return { projectRoot: resolveRealSafe(lock.projectRoot), source: "lock" };
     }
@@ -499,7 +499,8 @@ export function initProjectLedger(projectRoot, options = {}) {
       : MANIFEST_FILE_LEGACY;
 
   const manifest = {
-    version: 1,
+    ...existing,
+    version: existing?.version || 1,
     protocolVersion: targetProtocol,
     projectId: existing?.projectId || newProjectId(),
     active: options.active || existing?.active || "LEDGER.md",
@@ -979,7 +980,7 @@ export function migrateProjectLedger(projectRoot, { op = "v4", dryRun = true } =
       // 1. 先原子写出 V4 根清单 + D303 子目录镜像
       const nextManifest = {
         ...manifest,
-        protocolVersion: PROTOCOL_V4,
+        protocolVersion: Math.max(curProto, PROTOCOL_V4),
         migratedFrom: curProto,
         migratedAt: formatLocalTime(new Date(), true),
       };
@@ -1037,7 +1038,7 @@ export function migrateProjectLedger(projectRoot, { op = "v4", dryRun = true } =
         ok: true,
         op: "v4",
         dryRun: false,
-        protocolVersion: PROTOCOL_V4,
+        protocolVersion: nextManifest.protocolVersion,
         manifestFile: MANIFEST_FILE_V4,
         memoryRoot: manifest.memoryRoot || null,
         restampedCount: restamped,
@@ -1050,7 +1051,7 @@ export function migrateProjectLedger(projectRoot, { op = "v4", dryRun = true } =
       op: "v4",
       dryRun: true,
       currentProtocol: curProto,
-      targetProtocol: PROTOCOL_V4,
+      targetProtocol: Math.max(curProto, PROTOCOL_V4),
       v3FingerprintFiles: v3FpFiles.length,
       zeroDirectoryMove: true,
       actions,

@@ -1,107 +1,46 @@
-# codex-ledger-memory（Codex CLI 项目台账记忆适配）
+# codex-ledger-memory · Codex CLI 项目台账
 
-面向 **OpenAI Codex CLI** 的项目级统一记忆与台账适配器。装上它，Codex 与 DSH / Antigravity / Pi **共用同一份项目记忆**。
+项目记忆随工作区共享，会话进度按 `codex:<会话或子线程 ID>` 隔离。Codex 可与 DSH、Antigravity、Pi 共用本地文件。已有隔离目录的项目可以使用动态唤醒、热状态和净产出刻度；补齐 V5 抬头后才能充分利用状态过滤与触发词。适配器不自动升级项目，不另调外部模型。
 
-管的不是对话记录，是**项目自身的记忆载体 —— 台账**。台账的文件划分与字段结构由模型初始化时依项目类型自行确定；适配器只负责**接入、注入、回写与拦截**。
+## 安装与启用
 
----
+需要 Node.js 22.12+。本版协议核对基线为 **Codex CLI 0.179.0**，旧版可能没有全部事件。安装已发布的 npm 版本：
 
-## 它真正兑现的两件事
-
-### 一、Codex 里"换对话不丢进度"—— 因为记忆按项目统一，不按会话分家
-
-同一个项目的记忆是**一份**（活跃台账 + 决策卡片 + 回合流水 + 经验教训 + 活动日志）：
-
-- **跨端无损**：Codex 写的台账，DSH / Antigravity / Pi 立刻读得到；反过来同样成立；
-- **写入不互吞**：写入带 `revision` 校验 —— 你没见过的其他会话条目不会被覆盖，而是自动保留进「其他会话的进展」；
-- **身份可辨**：条目行首带会话编号，谁写的、什么时候写的，一眼可辨。
-
-### 二、`PRINCIPLES.md` 是**物理**防线，不是"建议"
-
-Codex CLI 的 `PreToolUse` 钩子命中「直接改写 `PRINCIPLES.md`」时：
-
-```
-stderr 输出说明  →  process.exit(2)  →  Codex 物理拒绝该次调用
-```
-
-⇒ 根本原则**只能**通过 `ledger_propose_principle` 提议、由使用者批准。**这是拦截，不是提示。**
-★ 为什么值得用退出码而不是提示词：提示词只能"劝"，钩子能"拒"。
-
----
-
-## 装了什么（三处，全部幂等）
-
-安装器 `install-codex.mjs` 只动这三处，且**先备份再写**：
-
-| 落点 | 做什么 | 安全约束 |
-|---|---|---|
-| `~/.codex/config.toml` | 追加/更新 `[mcp_servers.ledger_memory]`，桥接到本地 Daemon 的 `/mcp` | **幂等**；**绝不触碰文件里其他节**；写入前自动备份 |
-| `~/.codex/hooks.json` | 合并 Ledger Memory 的钩子条目 | **幂等合并**；**保留用户已有的其他 hook** |
-| `~/.codex/skills/ledger-memory/SKILL.md` | 安装工作流纪律技能 | 纯文本，可随时删 |
-
-★ 未检测到 `~/.codex` 目录时**直接跳过**，不擅自创建。
-★ 装完可**一键回滚**（备份由 `backupPluginConfig` 统一管理）。
-
-### `SKILL.md` 里的四条核心纪律
-
-1. **先读后写**：替换活跃台账前必须先 `ledger_read` 拿 `revision` / `etag`；增量更新优先 `mode: "append"`。
-2. **先记后压**：改完代码或定了关键决策，及时 `ledger_write` + `ledger_log_write`（L1 回合小结）。
-3. **原则物理防线**：`PRINCIPLES.md` 严禁直接修改，只能提议。
-4. **V4 中立协议**：新项目默认 `.ledger-memory.json` + `<项目名>-ledger-memory/`，旧 `.dsh-ledger.json` 原地无损兼容；用 `ledger_migrate({ op: "v4", dryRun: true })` 渐进升级。
-
----
-
-## 能用的工具（23 个，经 MCP 桥接）
-
-```
-ledger_init      ledger_status    ledger_read      ledger_write     ledger_archive
-ledger_compact   ledger_conform   ledger_log       ledger_log_write ledger_recall
-ledger_search    ledger_index     ledger_triage    ledger_handoff   ledger_note
-ledger_goals     ledger_lessons   ledger_lock      ledger_migrate   ledger_extension
-ledger_checkpoint  ledger_propose_principle        ledger_principles_access
-```
-
-工具**本身不带结论**：`ledger_search` 每行只给 ref + 分数 + 命中词 + 一行片段，并明写「分数只表示字面重合，不表示它就是答案」。
-
----
-
-## 安装
-
-```bash
-# 国内高速镜像（推荐）
-npm install -g codex-ledger-memory --registry=https://registry.npmmirror.com
-codex-ledger-memory
-
-# 或 npm 官方源
+```sh
 npm install -g codex-ledger-memory
 codex-ledger-memory
 ```
 
-装完重启 Codex CLI 会话即可生效。
+测试当前源码时，在已安装依赖的主仓执行 `node adapters/codex/install-codex.mjs`，脚本直接引用工作树，移动仓库后须重装。源码安装要求已有 Codex 数据目录；npm 安装可新建目录，并把自包含脚本放到 `$LEDGER_MEMORY_HOME/runtime/codex/`，不依赖 npm 临时缓存。
 
----
+1. 查看安装输出的 `configPath`、`hooksPath`、`skillPath` 与 `backupId`。`CODEX_HOME` 默认 `~/.codex`；`LEDGER_MEMORY_HOME` 默认 `~/.ledger-memory`。使用自定义目录时，安装和运行 Codex 均需设置同样的变量。
+2. 重启 Codex，执行 `/hooks`，逐项核对路径并信任来源。**已发现或 enabled 不等于已信任**。更新命令、路径或选项后可能需要重新审阅。安装器不写信任状态，不改全局功能开关。`codex features list` 可检查 `hooks`。
+3. 在 `/mcp` 查看 `ledger_memory`，调用 `ledger_status` 核对项目根和协议。已有项目先读 `ledger_read`；需要升级时先 `ledger_migrate({op:"v5"})` 检查待迁卡片，再分批 `v5_commit`。不要用初始化覆盖旧项目。
 
-## 诚实边界（Codex 这一端特有的）
+两个安装入口共用合并逻辑：更新 `config.toml` 的 `[mcp_servers.ledger_memory]` 启动命令、参数和平台环境变量，保留既有禁用态；在 `hooks.json` 中用 `hooks.<事件>[].hooks[]` 注册 `type: "command"`，替换旧版扁平台账命令并保留同组其他处理器；部署 `skills/ledger-memory/SKILL.md`。损坏的 JSON 先报错，不覆盖。安装器面向标准 TOML 表头与单行 args；自定义多行 args 请先整理。既有目标文件先备份到 `$LEDGER_MEMORY_HOME/plugin-backups/codex/<backupId>/`，可从记忆枢纽按快照恢复。回滚恢复旧文件，不会删除首次安装才新增的文件；如需撤销首次安装，仅移除本适配器的配置与脚本。
 
-1. **钩子面比 DSH / Antigravity 窄**：本适配器用到的是 `PreToolUse`（exit 2 物理阻断）与 `Pre/PostCompact`。Codex CLI **没有** Antigravity 那种 `PreInvocation` 级别的"每一拍注入"，所以「每回合自动续推」在这端主要靠 **`SKILL.md` 纪律 + 工具主动调用**，而不是机制强制。
-2. **压缩前后的动作依赖宿主事件**：`PreCompact` 用来"压缩前把结论固化"，`PostCompact` 用来"压缩后补回指针"。宿主若未触发这些事件，对应动作不会发生。
-3. **默认零外部模型**：适配器与 core 默认路径都不做任何外部模型调用；任何"再让模型判一次"的能力只能是旁路加分项（默认关、失败即降级）。
-4. **跨端共享的是文件与运行时状态**：所以会话身份必须落盘，否则会出现"两边指纹各存一份、对方一写就整份重注"。
+## 十个原生事件如何工作
 
----
-
-## 同系列生态
-
-| 平台 | npm 包 |
+| Codex 事件 | 行为 |
 |---|---|
-| **「记忆枢纽」桌面控制台 + 跨平台 Core / Daemon** | [GitHub Releases](https://github.com/18477514055/ledger-memory/releases) · [主仓库](https://github.com/18477514055/ledger-memory) |
-| DeepSeek Harness (DSH) | `dsh-ledger-memory` |
-| Antigravity (反重力) | `agy-ledger-memory` |
-| **OpenAI Codex CLI（本适配器）** | **`codex-ledger-memory`** |
-| Pi Coding Agent | `pi-ledger-memory` |
+| `SessionStart`、`SubagentStart` | 启动、恢复或分叉时注入项目上下文。子代理优先使用 `agent_id`，不挪用父会话的写入进度。 |
+| `UserPromptSubmit` | `prompt` 作为 `userMessage`，连同 `turn_id`、工作区与 `transcript_path` 传到共享引擎，触发变更同步、V5 动态回忆与尾部提醒。 |
+| `PreToolUse` | 解析 `apply_patch` 的 `tool_input.command` 和 Bash、MCP 调用。命中未授权原则改写时 stderr 说明并退出 2；处理器使用 `onFailure: "block"`。这是对已触发钩子的防误改，不是文件系统访问控制。 |
+| `PostToolUse` | 从实际返回值判断成功、失败与预览；记录补丁文件、错误和台账写入进度，再以空用户输入请求增量同步。不会把工具回显冒充用户发言。 |
+| `PostModelRequest` | 对有隔离记忆目录的项目，仅统计已完成 `sampling` 的 `token_usage.output_tokens`；排除缓存输入、压缩请求、失败及缺少 usage 的事件。 |
+| `PreCompact` | 预固化胶囊。手动压缩未通过落盘门时返回 `continue:false` 及 `stopReason`；自动压缩仅发 `systemMessage` 提醒，避免在窗口满时陷入重试。 |
+| `PostCompact` | 仅写会话与目录隔离的空标记。由 `SessionStart(source=compact)` 或下一次可注入的用户/工具事件再生成恢复正文；不会把台账打印成状态消息。 |
+| `Stop`、`SubagentStop` | 有未完成的修改时以 `decision:"block"` 提醒补记；尊重 `stop_hook_active`，同轮不无限追回。 |
 
----
+`SessionStart`、`SubagentStart`、`UserPromptSubmit`、`PostToolUse` 的输出为 `hookSpecificOutput.{hookEventName,additionalContext}`。`PreModelRequest` 是观察钩子，不是 DSH 的任意时刻注入口；`PostCompact` 的原生输出也不支持 `additionalContext`。若宿主没有触发后续事件，就没有即时重注。宿主有权对长上下文截断或转存；非工具执行的外部文件变化没有工具回执。具体协议见 [0.179.0 事件 schema](https://github.com/openai/codex/tree/rust-v0.179.0/codex-rs/hooks/schema/generated) 和 [配置 schema](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/config.schema.json)。
 
-## License
+Hook 调用优先送本机 daemon 的 `HookLifecycleV5`；旧 daemon、离线或 `LEDGER_NO_DAEMON_BRIDGE=1` 时使用同一版内置引擎。`codexBlockPrinciplesExit2`、`codexPreCompactSolidify`、`codexPostCompactReinject` 和 `stopRecoveryGate` 由共享设置管理。MCP 可用工具以 `tools/list` 为准；项目写操作前先读取 revision，原则改动先提议交用户批准。
 
-MIT
+## 主仓隔离验收
+
+```sh
+node tests/codex-parity.test.mjs
+node tests/codex-parity.test.mjs --live-cli
+```
+
+第一条在临时项目和数据目录内运行真实 Node 钩子、源码安装器、模拟 npm 布局的独立安装器、回滚及本地 daemon。第二条另启本机 `codex app-server` 调 `hooks/list`，验证十条命令被宿主识别，**不授权、不发模型请求**。Windows 临时目录可能提示无法创建 PATH aliases，不影响枚举。该检查不等同于已在交互会话中执行所有事件。

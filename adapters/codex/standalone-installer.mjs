@@ -1,112 +1,145 @@
 #!/usr/bin/env node
-/**
- * codex-ledger-memory 独立零依赖安装器（随 npm 包与独立仓库发布）
- *
- * 自动备份原 ~/.codex/config.toml 与 hooks.json 后幂等写入 MCP 与生命周期 Hooks，
- * 并部署 ledger-memory SKILL.md，支持随时回滚。
- */
+// 此文件原样复制为 npm 包 bin/install-codex.mjs；源码安装器也复用这里的配置合并逻辑。
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const pkgRoot = path.resolve(__dirname, "..");
-const pkgMeta = JSON.parse(fs.readFileSync(path.join(pkgRoot, "package.json"), "utf8"));
-const codexDir = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex");
-const cfgPath = path.join(codexDir, "config.toml");
-const hooksPath = path.join(codexDir, "hooks.json");
-const skillDst = path.join(codexDir, "skills", "ledger-memory", "SKILL.md");
+const here = fileURLToPath(import.meta.url);
+const EVENTS = [
+  "SessionStart", "SubagentStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
+  "PostModelRequest", "PreCompact", "PostCompact", "Stop", "SubagentStop",
+];
+const slash = (s) => s.replaceAll("\\", "/");
+const json = (obj) => JSON.stringify(obj, null, 2) + "\n";
+const object = (v) => v && typeof v === "object" && !Array.isArray(v);
 
-const homeDir = process.env.LEDGER_MEMORY_HOME?.trim() || path.join(os.homedir(), ".ledger-memory");
-const runtimeDir = path.join(homeDir, "runtime", "codex");
-fs.mkdirSync(runtimeDir, { recursive: true });
-
-// 0. 将运行时脚本复制到稳定目录 ~/.ledger-memory/runtime/codex/，彻底免疫 npx 临时目录清理与 trusted_hash 漂移
-const stableBridge = path.join(runtimeDir, "mcp-bridge.mjs");
-const stableHook = path.join(runtimeDir, "hook-dispatch.mjs");
-fs.copyFileSync(path.join(pkgRoot, "dist", "mcp-bridge.mjs"), stableBridge);
-fs.copyFileSync(path.join(pkgRoot, "dist", "hook-dispatch.mjs"), stableHook);
-fs.writeFileSync(
-  path.join(runtimeDir, "manifest.json"),
-  JSON.stringify({ name: pkgMeta.name, version: pkgMeta.version, updatedAt: new Date().toISOString() }, null, 2) + "\n",
-  "utf8"
-);
-
-const bridgeScript = stableBridge.replace(/\\/g, "/");
-const hookScript = stableHook.replace(/\\/g, "/");
-
-if (!fs.existsSync(codexDir)) {
-  fs.mkdirSync(codexDir, { recursive: true });
-}
-
-function writeAtomic(filePath, content) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmp, content, "utf8");
-  fs.renameSync(tmp, filePath);
-}
-
-// 1. 备份既有配置至统一目录 ~/.ledger-memory/plugin-backups/codex/（与记忆枢纽一键回滚对齐）
-const backupId = new Date().toISOString().replace(/[:.]/g, "-");
-const backupDir = path.join(homeDir, "plugin-backups", "codex", backupId);
-const backedFiles = [];
-for (const fp of [cfgPath, hooksPath]) {
-  if (fs.existsSync(fp)) {
-    fs.mkdirSync(backupDir, { recursive: true });
-    fs.copyFileSync(fp, path.join(backupDir, path.basename(fp)));
-    backedFiles.push(fp);
+function writeAtomic(file, content) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp.${process.pid}`;
+  try {
+    fs.writeFileSync(tmp, content, { mode: 0o600, flag: "wx" });
+    fs.renameSync(tmp, file);
+  } finally {
+    fs.rmSync(tmp, { force: true });
   }
 }
-if (backedFiles.length > 0) {
-  writeAtomic(
-    path.join(backupDir, "manifest.json"),
-    JSON.stringify({ platform: "codex", backupId, files: backedFiles }, null, 2)
-  );
+
+function hookCommand(script, event) {
+  const p = slash(script);
+  if (/[\r\n]/.test(p) || (process.platform === "win32" && /[%!"]/.test(p))) {
+    throw new Error("请换用不含 shell 展开字符的 Ledger Memory 安装路径");
+  }
+  const quoted = process.platform === "win32" ? `"${p}"` : `'${p.replaceAll("'", "'\\''")}'`;
+  return `node ${quoted} --event=${event}`;
 }
 
-// 2. 幂等更新 config.toml
-const origToml = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, "utf8") : "";
-const sectionBlock = [
-  "[mcp_servers.ledger_memory]",
-  'command = "node"',
-  `args = ["${bridgeScript}"]`,
-  "enabled = true",
-  "",
-].join("\n");
-const existingRe = /\[mcp_servers\.ledger_memory\][\s\S]*?(?=\r?\n\[|$)/;
-const nextToml = existingRe.test(origToml)
-  ? origToml.replace(existingRe, sectionBlock.trimEnd())
-  : `${origToml}${origToml.endsWith("\n") || origToml === "" ? "\n" : "\n\n"}# Ledger Memory (记忆枢纽) 跨平台项目台账 MCP\n${sectionBlock}`;
-writeAtomic(cfgPath, nextToml);
-
-// 3. 幂等合并 hooks.json
-let hooksDoc = { hooks: {} };
-try {
-  if (fs.existsSync(hooksPath)) hooksDoc = JSON.parse(fs.readFileSync(hooksPath, "utf8"));
-} catch {
-  hooksDoc = { hooks: {} };
+function mergeHooks(doc, script) {
+  if (!object(doc) || ("hooks" in doc && !object(doc.hooks))) throw new Error("hooks.json 结构不合法，未写入");
+  doc.hooks ??= {};
+  for (const ev of EVENTS) {
+    const groups = doc.hooks[ev] ?? [];
+    if (!Array.isArray(groups)) throw new Error(`hooks.${ev} 应为数组，未写入`);
+    const entry = { type: "command", command: hookCommand(script, ev), timeout: 8 };
+    if (ev === "PreToolUse") entry.onFailure = "block";
+    if (["PreToolUse", "PostToolUse", "Stop", "SubagentStop"].includes(ev)) entry.includeWorkspaceRoots = true;
+    // 只认本适配器的旧扁平命令和新版 handler；不能误删别人的同名 hook-dispatch.mjs。
+    const ours = (h) => h?.command === entry.command || (
+      typeof h?.command === "string" && /^node\s+["'].*\/(?:adapters|runtime)\/codex\/hook-dispatch\.mjs["']\s+--event=\w+$/i.test(slash(h.command))
+    );
+    const kept = [];
+    for (const group of groups) {
+      if (!object(group)) throw new Error(`hooks.${ev} 包含非法分组，未写入`);
+      if (!("hooks" in group)) {
+        if (!ours(group)) kept.push(group);
+        continue;
+      }
+      if (!Array.isArray(group.hooks)) throw new Error(`hooks.${ev}[].hooks 应为数组，未写入`);
+      const hooks = group.hooks.filter((h) => !ours(h));
+      if (hooks.length || !group.hooks.length) kept.push({ ...group, hooks });
+    }
+    doc.hooks[ev] = [...kept, { hooks: [entry] }];
+  }
+  return doc;
 }
-hooksDoc.hooks = hooksDoc.hooks || {};
-for (const ev of ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PreCompact", "PostCompact", "Stop"]) {
-  const list = Array.isArray(hooksDoc.hooks[ev]) ? hooksDoc.hooks[ev] : [];
-  const filtered = list.filter((item) => !String(item?.command || "").includes("hook-dispatch.mjs"));
-  const entry = { command: `node "${hookScript}" --event=${ev}`, timeout: 8 };
-  if (ev === "PreToolUse") entry.onFailure = "block";
-  filtered.push(entry);
-  hooksDoc.hooks[ev] = filtered;
+
+function mergeToml(text, bridge) {
+  const nl = text.includes("\r\n") ? "\r\n" : "\n";
+  const args = `args = [${JSON.stringify(slash(bridge))}]`;
+  const env = 'LEDGER_PLATFORM = "codex"';
+  const header = /^\s*\[mcp_servers\.ledger_memory\]\s*(?:#.*)?$/;
+  const lines = text.split(/\r?\n/);
+  const start = lines.findIndex((l) => header.test(l));
+  const insert = (at, ...rows) => lines.splice(at, 0, ...rows);
+  const endOf = (idx) => {
+    const next = lines.findIndex((l, i) => i > idx && /^\s*\[/.test(l));
+    return next < 0 ? lines.length : next;
+  };
+  if (start < 0) {
+    if (text && lines.at(-1)) lines.push("");
+    lines.push("[mcp_servers.ledger_memory]", 'command = "node"', args, "enabled = true", "");
+  } else {
+    // 只接管本节的启动命令和参数；超时、用户禁用态、env 等留在原位。
+    for (const [pattern, replacement] of [[/^\s*command\s*=/, 'command = "node"'], [/^\s*args\s*=/, args]]) {
+      const end = endOf(start);
+      const idx = lines.findIndex((l, i) => i > start && i < end && pattern.test(l));
+      if (idx < 0) insert(start + 1, replacement);
+      else {
+        if (replacement === args && !/\]\s*(?:#.*)?$/.test(lines[idx])) throw new Error("请先将 ledger_memory.args 改成单行数组");
+        lines[idx] = replacement;
+      }
+    }
+  }
+  const server = lines.findIndex((l) => header.test(l));
+  const inline = lines.findIndex((l, i) => i > server && i < endOf(server) && /^\s*env\s*=/.test(l));
+  if (inline >= 0) {
+    const row = lines[inline];
+    if (!/^\s*env\s*=\s*\{.*\}\s*(?:#.*)?$/.test(row)) throw new Error("请检查 ledger_memory.env 配置");
+    if (!/\bLEDGER_PLATFORM\s*=/.test(row)) lines[inline] = row.replace(/\{\s*/, (s) => s + env + (/\{\s*\}/.test(row) ? "" : ", "));
+  } else {
+    const idx = lines.findIndex((l) => /^\s*\[mcp_servers\.ledger_memory\.env\]\s*(?:#.*)?$/.test(l));
+    if (idx < 0) lines.push("[mcp_servers.ledger_memory.env]", env, "");
+    else if (!lines.slice(idx + 1, endOf(idx)).some((l) => /^\s*LEDGER_PLATFORM\s*=/.test(l))) insert(idx + 1, env);
+  }
+  return lines.join(nl);
 }
-writeAtomic(hooksPath, JSON.stringify(hooksDoc, null, 2) + "\n");
 
-// 4. 部署 SKILL.md
-fs.mkdirSync(path.dirname(skillDst), { recursive: true });
-fs.copyFileSync(path.join(pkgRoot, "SKILL.md"), skillDst);
+export function installCodex({ sourceDir } = {}) {
+  const root = sourceDir || path.resolve(path.dirname(here), "..");
+  const meta = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+  const dir = path.resolve(process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex"));
+  if (sourceDir && !fs.existsSync(dir)) throw new Error("未检测到 Codex 目录，跳过源码安装");
+  const home = path.resolve(process.env.LEDGER_MEMORY_HOME?.trim() || path.join(os.homedir(), ".ledger-memory"));
+  const runtime = path.join(home, "runtime", "codex");
+  const bridge = sourceDir ? path.resolve(root, "../../packages/daemon/bin/ledger-stdio-bridge.mjs") : path.join(runtime, "mcp-bridge.mjs");
+  const script = path.join(sourceDir || runtime, "hook-dispatch.mjs");
+  const configPath = path.join(dir, "config.toml");
+  const hooksPath = path.join(dir, "hooks.json");
+  const skillPath = path.join(dir, "skills", "ledger-memory", "SKILL.md");
+  const read = (p) => fs.readFileSync(p, "utf8").replace(/^\uFEFF/, "");
+  // 所有解析/校验必须早于首个写操作，尤其不能把损坏的用户配置当空配置覆盖。
+  const hooks = mergeHooks(fs.existsSync(hooksPath) ? JSON.parse(read(hooksPath)) : {}, script);
+  const toml = mergeToml(fs.existsSync(configPath) ? read(configPath) : "", bridge);
+  const targets = new Map([[configPath, toml], [hooksPath, json(hooks)], [skillPath, read(path.join(root, "SKILL.md"))]]);
+  if (!sourceDir) {
+    targets.set(bridge, fs.readFileSync(path.join(root, "dist/mcp-bridge.mjs")));
+    targets.set(script, fs.readFileSync(path.join(root, "dist/hook-dispatch.mjs")));
+    targets.set(path.join(runtime, "manifest.json"), json({ name: meta.name, version: meta.version, updatedAt: new Date().toISOString() }));
+  }
+  const backupId = new Date().toISOString().replace(/[:.]/g, "-");
+  const snapshot = path.join(home, "plugin-backups", "codex", backupId);
+  fs.mkdirSync(snapshot, { recursive: true, mode: 0o700 });
+  const files = [];
+  for (const originalPath of targets.keys()) {
+    if (!fs.existsSync(originalPath)) continue;
+    const backupFile = path.basename(originalPath);
+    fs.copyFileSync(originalPath, path.join(snapshot, backupFile), fs.constants.COPYFILE_EXCL);
+    files.push({ originalPath, backupFile });
+  }
+  writeAtomic(path.join(snapshot, "_meta.json"), json({ platformId: "codex", createdAt: new Date().toISOString(), files }));
+  for (const [file, body] of targets) writeAtomic(file, body);
+  return { ok: true, platform: "codex", version: meta.version, backupId, configPath, hooksPath, skillPath,
+    events: EVENTS, next: "重启 Codex，在 /hooks 逐项审阅并信任本适配器命令；未信任的钩子不会执行。" };
+}
 
-console.log(
-  JSON.stringify(
-    { ok: true, platform: "codex", version: pkgMeta.version, backupId, configPath: cfgPath, hooksPath, skillPath: skillDst },
-    null,
-    2
-  )
-);
-console.log("💡 桌面可视化控制台「记忆枢纽」请从 GitHub Releases 获取: https://github.com/18477514055/ledger-memory/releases");
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === here) console.log(json(installCodex()).trimEnd());

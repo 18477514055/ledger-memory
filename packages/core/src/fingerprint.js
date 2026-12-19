@@ -17,6 +17,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { isUnderReal, writeFileAtomic } from "./utils.js";
+import { applyFingerprint3, readFingerprint3, verifySeal } from './v5-io.js';
 
 export const FP_VERSION = 1;
 export const FP_MARK_V4 = "<!-- ledger-memory-fp:";
@@ -40,7 +41,6 @@ const FP_LINK_RE = new RegExp(
 const FP_LEGACY_RE =
   /<!--\s*(?:ledger-memory-fp|dsh-ledger-fp):\s*v=(\d+)\s+kind=([a-z][a-z0-9_-]*)\s+project=([0-9a-f]{16})\s+key=(\S+?)\s+sha8=([0-9a-f]{8})\s*-->/;
 const INLINE_RE = /<!--(ledger-id|dsh-id):([0-9a-f]{16}):([^\s<>]+?)-->/;
-const INLINE_RE_GLOBAL = /\s*<!--(?:ledger-id|dsh-id):[0-9a-f]{16}:[^\s<>]+?-->/g;
 
 /** 生成 16 位十六进制项目 ID */
 export function newProjectId() {
@@ -105,34 +105,9 @@ export function isInlineBeaconIn(line) {
  * 剥离文本中的全部三处指纹载体（V4 + V3/V2 均彻底剥离），返回纯净正文
  */
 export function stripFingerprints(rawText) {
-  let text = String(rawText ?? "").replace(/^\uFEFF/, "");
-
-  // 1. 剥离顶部 YAML frontmatter 中的指纹键
-  const fmMatch = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
-  if (fmMatch && FP_FRONT_RE.test(fmMatch[1])) {
-    const restLines = fmMatch[1]
-      .split(/\r?\n/)
-      .filter((l) => !/^\s*(?:ledger-fp-front|dsh-fp-front):\s*/.test(l));
-    const after = text.slice(fmMatch[0].length);
-    if (restLines.length === 0) {
-      text = after;
-    } else {
-      text = `---\n${restLines.join("\n")}\n---\n${after}`;
-    }
-  }
-
-  // 2. 剥离独立指纹注释行与末尾链接引用定义行
-  const lines = text.split(/\r?\n/);
-  const cleaned = [];
-  for (const line of lines) {
-    if (FP_COMMENT_RE.test(line) || FP_LEGACY_RE.test(line) || isFingerprintLinkLine(line)) {
-      continue;
-    }
-    // 3. 剥离行内信标
-    cleaned.push(line.replace(INLINE_RE_GLOBAL, ""));
-  }
-
-  return cleaned.join("\n").replace(/\n+$/, "\n").replace(/^\n+/, "");
+  const src = String(rawText ?? '').replace(/^\uFEFF/, '');
+  const body = applyFingerprint3(src, undefined, { strip: true }).text;
+  return body && src.endsWith('\n') ? body + '\n' : body;
 }
 
 /** 渲染独立注释指纹行 */
@@ -165,35 +140,11 @@ export function stampFingerprint(rawText, meta) {
   if (!PROJ_RE.test(project)) throw new Error(`指纹 project 非法: ${project}`);
   if (!keyIsSafe(encodedKey)) throw new Error(`指纹 key 非法: ${encodedKey}`);
 
-  const body = stripFingerprints(rawText);
-  const check = identityCheck(v, kind, project, encodedKey);
-  const seal = sha8Of(body);
-  const fields = `v=${v} kind=${kind} project=${project} key=${encodedKey} check=${check} seal=${seal}`;
-
-  const inlinePrefix = brand === "v3" ? "dsh-id" : "ledger-id";
-  const frontKey = brand === "v3" ? "dsh-fp-front" : "ledger-fp-front";
-  const linkKey = brand === "v3" ? "dsh-fp-link" : "ledger-fp-link";
-  const linkTag = brand === "v3" ? "dsh-ledger-fp" : "ledger-memory-fp";
-
-  // 载体 2：行内信标附在首个非空正文行末尾
-  const bodyLines = body.split("\n");
-  let beaconPlaced = false;
-  for (let i = 0; i < bodyLines.length; i++) {
-    if (bodyLines[i].trim() !== "" && !bodyLines[i].startsWith("---")) {
-      bodyLines[i] = `${bodyLines[i]} <!--${inlinePrefix}:${project}:${encodedKey}-->`;
-      beaconPlaced = true;
-      break;
-    }
-  }
-  const bodyWithBeacon = bodyLines.join("\n").replace(/\n+$/, "");
-
-  const frontmatter = `---\n${frontKey}: ${fields}\n---`;
-  const linkLine = `[${linkKey}]: ${linkTag} ${fields}`;
-
-  if (!beaconPlaced) {
-    return `${frontmatter}\n${renderFingerprintLine({ v, kind, project, key: encodedKey, seal, brand })}\n\n${linkLine}\n`;
-  }
-  return `${frontmatter}\n${bodyWithBeacon}\n\n${linkLine}\n`;
+  const clean = stripFingerprints(rawText);
+  const yaml = clean.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
+  const body = yaml ? clean.slice(yaml[0].length) : clean;
+  const sealed = applyFingerprint3(body, { v, kind, project, key: encodedKey }, { brand }).text;
+  return yaml ? `---\n${yaml[1]}\n${sealed.slice(4)}` : sealed;
 }
 
 function parseMatchedFields(m, offset, source, brandToken) {
@@ -239,9 +190,11 @@ export function extractFingerprint(rawText) {
 
   const validFull = candidates.find((c) => c.valid);
   if (validFull) {
+    const parsed = readFingerprint3(text);
+    if (!parsed.ok) return { ...validFull, valid: false, tampered: true, sealMatches: false, carriersFound: candidates.length };
     return {
       ...validFull,
-      sealMatches: validFull.seal === actualSeal,
+      sealMatches: verifySeal(text, parsed).ok,
       carriersFound: candidates.length + (INLINE_RE.test(text) ? 1 : 0),
     };
   }

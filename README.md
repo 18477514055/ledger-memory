@@ -17,8 +17,8 @@
 
 - **开局即推**：任何一端的新会话，第一回合就收到当前状态的注入 —— 不必等谁交代，也不必自己想起来去查；
 - **同源可辨**：条目行首带会话编号，谁写的、什么时候写的，一眼可辨；
-- **写入不互吞**：写入带修订号（`revision`）校验 —— 你没见过的其他会话条目**不会被覆盖**，而是自动保留进「其他会话的进展」小节。两个模型先后（甚至同时）动同一个项目，进度不会互相吃掉。
-- **跨端无损**：DSH 写的台账，Antigravity / Codex / Pi 立刻读得到；反过来同样成立。这一条不是承诺，是**裁判测试**：`tests/cross-platform-compat.test.mjs` 让 **core V4/V3 ⇄ 原 DSH 源码 ⇄ 原 Antigravity 源码**三方真实双向互写，任一侧读不回就红。
+- **冲突保护**：整份替换请传 `ifMatch`，冲突时重新读取；活跃台账也可用 `ifRevision` 保留其他会话新增的列表项。选块归档要求精确修订号，不接受过期编号。
+- **跨端验证**：`tests/cross-platform-compat.test.mjs` 和 `tests/v5-bridge.test.mjs` 可直接导入 DSH 源码，检查磁盘互写、三处指纹和相同输入下的动态唤醒结果。
 
 ⇒ 差别在一句话：**项目只有一份进度，谁进来看到的都是同一份。**
 
@@ -69,7 +69,7 @@ GUI 上那句"已截断"是**客户端预览的显示折行**，模型拿到的�
 
 | 包 | 职责 |
 |---|---|
-| `packages/core` | 平台无关协议内核：V4/V3 协议、文件指纹、清单镜像、台账读写、卡片（决策/目标/教训）、扩展记忆、L0–L4 日志与逐字胶囊、检索、文件锚定、注入渲染、压缩器、尾焦点保护、看板服务 |
+| `packages/core` | 平台无关协议内核：V5 卡片与状态、V4/V3 清单、文件指纹、台账读写、扩展记忆、日志与胶囊、检索、文件锚定、注入、压缩保护、共享生命周期与看板服务 |
 | `packages/daemon` | 本地统一服务：标准 Streamable HTTP MCP 端点 + Hook API + Board API + 设置/原则/插件管理 + 审计流 + 插件自动发现 |
 | `packages/desktop` | 「记忆枢纽」桌面控制台（Fluent 2，浅色默认 + 一键深色，原生快捷键） |
 | `adapters/codex` | Codex CLI 适配：`config.toml` MCP 桥 + `hooks.json` + `SKILL.md` |
@@ -81,17 +81,25 @@ GUI 上那句"已截断"是**客户端预览的显示折行**，模型拿到的�
 
 | 平台 | npm 包 | 接入方式 | 这个平台做的事 |
 |---|---|---|---|
-| **DeepSeek Harness (DSH)** | `dsh-ledger-memory` | Cordis 宿主插件（6 类同步事件） | 原生多层压缩、`/ledger` 12 子命令、交互卡片、原生看板、V4 双协议与 Daemon 协同 |
-| **Antigravity (反重力)** | `agy-ledger-memory` | 5 大 Lifecycle Hooks + MCP | **23 MCP 工具 + 17 个物理隔离工作台工具**、侧边栏 MCP App、压后焦点保护、外部高保真接力压缩器 |
-| **OpenAI Codex CLI** | `codex-ledger-memory` | `config.toml` + `hooks.json` + `SKILL.md` | `PreToolUse` **exit code 2 物理阻断**、`Pre/PostCompact` 通知 |
-| **Pi Coding Agent** | `pi-ledger-memory` | 原生 TypeScript Extension | 8 个原生工具 + `session_start` 钩子 + `/ledger` 命令 |
+| **DeepSeek Harness (DSH)** | `dsh-ledger-memory` | Cordis 宿主插件 | 1.9.0 参考实现：V5 记忆、内核压缩、交互卡片、原生看板 |
+| **Antigravity (反重力)** | `agy-ledger-memory` | 5 个 Lifecycle Hooks + 23 个 MCP 工具 | 通过 PreInvocation 与轨迹识别压缩、预存胶囊并恢复；有无 Daemon 都走同一生命周期 |
+| **OpenAI Codex CLI** | `codex-ledger-memory` | 本地 MCP 桥（23 工具）+ 10 个事件 + Skill | 须信任钩子。PostCompact 只登记，在 SessionStart(compact) 或下一个可注入事件恢复 |
+| **Pi Coding Agent** | `pi-ledger-memory` | 原生 TypeScript Extension | 23 个原生工具、隐藏上下文消息、压前压后事件、收尾检查与 `/ledger` 命令 |
 | *OpenCode* | *规划中* | *Streamable HTTP MCP + 进程内钩子* | *`tool.execute.before` 原则物理防线* |
 
-★ 各平台**共享同一份 core 与同一份磁盘记忆**，所以**磁盘上同一项目只有一套记忆文件**。平台差异只体现在"接入方式"与"这个宿主能挂哪些钩子"。
+DSH 是独立的参考实现，另三端共用本仓 Core。四端可以指向同一项目目录；会话 ID、压缩周期及工具回执仍按宿主隔离。上表描述当前源码，不代表 npm 已发布版本。
+
+### V5 记忆在各端如何工作
+
+1. 开局推送状态锚点和记忆地图。回合内用用户问题、相关文件与报错按需唤醒，单次最多 3 条决策和 2 条经验教训。退役卡退出常规榜；有替代关系时可追到新卡。
+2. 写入决策可附 `v5`，写入台账或回合小结可附 `hotState`。`STATE.md` 聚合项目现状及最近三个会话现场。`ledger_lessons` 支持修订、替代和退役。
+3. `ledger_archive({plan:true})` 列出块编号和冷却候选。确认后将返回的 `revision` 作为 `ifRevision`，提交 `blocks` 和 `tier`（1 留摘要、2 留指针、3 只归档）。净产出计量依赖宿主报告，不把上下文总量当成产出。
+4. 已有隔离目录可明确调用 `ledger_migrate({op:"v5"})` 开始分批升级；`v5_commit` 写入已核实抬头，待补为空时更新协议号。V5 不要求更换清单名。普通开局不会自动升级，旧扁平项目须先隔离目录。
+5. 压前保存胶囊不等于宿主已压缩。改文件后，成功更新活跃台账并分流才清除回合欠账；L1 可计入压缩周期落盘，但不是活跃台账更新。宿主支持时，收尾最多追回一次。
 
 ---
 
-## V4 中立磁盘协议（100% 向下兼容）
+## V4 中立磁盘协议与旧清单
 
 新建项目默认落 **V4 中立形态**；老项目**原地无损读写**，不需要搬家。
 
@@ -104,7 +112,7 @@ GUI 上那句"已截断"是**客户端预览的显示折行**，模型拿到的�
 | 链接引用定义 | `[ledger-fp-link]: ledger-memory-fp …` | `[dsh-fp-link]: dsh-ledger-fp …` |
 
 ★ **读侧双认**：任何一端都能同时读懂两套前缀；**写侧按项目代次决定**写哪一套。
-★ **升级是渐进式**：`ledger_migrate({ op: "v4", dryRun: true })` 先看它要动什么，确认后再落地 —— **不搬目录、不改历史文件的字节**，只切换清单名与新建文件的落款形态。
+★ **升级是渐进式**：`ledger_migrate({ op: "v4", dryRun: true })` 先预览。正式迁移会切换清单名并更新旧指纹载体，不搬动 V3 隔离目录。
 
 ### 为什么指纹要"中立"
 
@@ -189,14 +197,15 @@ npm install -g pi-ledger-memory     --registry=https://registry.npmmirror.com
 
 ---
 
-## 验证：五套测试各自证明什么
+## 验证：各测试覆盖的行为
 
 `npm test` 跑全套；`npm run guard:public` 跑发布前脱敏闸门。
 
 | 测试 | 它证明什么 |
 |---|---|
 | `tests/core-v4.test.mjs` | V4 中立协议、V3/V2 向下兼容、渐进迁移、按平台开关 |
-| `tests/cross-platform-compat.test.mjs` | **三端真实双向互写**：core V4/V3 ⇄ 原 DSH 源码 ⇄ 原 Antigravity 源码，任一侧读不回即红 |
+| `tests/cross-platform-compat.test.mjs` | 共享 Core ⇄ DSH 源码双向互写；本地设置 `DSH_LEDGER_LIB_DIR` 指向 DSH 插件的 `lib` 目录，CI 缺失即失败 |
+| `npm run test:parity` | V5 迁移与 DSH 对照、看板无损编辑、注入与压缩、MCP、Codex 与 Pi 事件。主仓无同级反重力源码时只测自身 MCP；实际双端比较另需同级源码和依赖 |
 | `tests/daemon-mcp.test.mjs` | 监听绑定 + 端口冲突自动递增 + `daemon.json` 落盘 + Bearer 防 CSRF + Host 防 DNS Rebinding |
 | `tests/mutation-probes.test.mjs` | **反向/变异探针**：每条核心安全守卫被破坏时必须报错 —— 杜绝"全绿但其实没在守" |
 | `tests/plugin-discovery.test.mjs` | "先装插件、后装管理器"的自动探测、一键纳管、备份回滚、本机实盘探测 |

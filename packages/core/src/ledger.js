@@ -17,6 +17,7 @@ import {
   readJsonSafe,
   readTextSafe,
   withFileLock,
+  withProjectWriter,
   writeFileAtomic,
   writeJsonAtomic,
 } from "./utils.js";
@@ -28,6 +29,7 @@ import { appendActivityLog } from "./logs-capsule.js";
 import { parseMarkdownSections } from "./cards.js";
 import { backupBeforeWrite } from "./backup.js";
 import { refuseMemoryRoleCollision } from "./memory-role-guard.js";
+import { extractV5ActiveBlocks } from './v5-cooling.js';
 
 export const PRESERVE_HEADING = "## 其他会话的进展（自动保留，未合并）";
 
@@ -108,13 +110,10 @@ export function readCoreDocument(projectRoot, target = "active") {
 /** 剥离变更登记区（用于并发防互吞与归档对齐，避免插件自动附注干扰正文判断） */
 export function splitChangeRegister(text) {
   const src = String(text ?? "");
-  const headerRe = /^##\s*(?:[一二三四五六七八九十]+、)?\s*变更登记(?:\s*[（(].*[）)])?\s*$/m;
-  const match = src.match(headerRe);
-  if (!match) return { body: src, register: "" };
-  return {
-    body: src.slice(0, match.index),
-    register: src.slice(match.index),
-  };
+  const block = extractV5ActiveBlocks(src).find(b => /^##[ \t]+(?:[一二三四五六七八九十]+、)?[ \t]*变更登记(?:[ \t]*[（(].*[）)])?$/.test(b.heading));
+  if (!block) return { body: src, register: '' };
+  const offset = src.split('\n', block.startIdx).reduce((n,line) => n + line.length + 1, 0);
+  return { body: src.slice(0,offset), register: src.slice(offset) };
 }
 
 /**
@@ -219,12 +218,11 @@ export function archiveSegmentOf(priorText, entriesText) {
  * 在活跃台账末尾维护变更登记（受 changeRegisterMax 限制）
  */
 function updateChangeRegister(cleanText, entryLine, maxEntries = 12) {
-  const headerRe = /^##\s*(?:[一二三四五六七八九十]+、)?\s*变更登记\s*$/m;
-  const match = cleanText.match(headerRe);
-  if (!match) {
+  const { body, register } = splitChangeRegister(cleanText);
+  if (!register) {
     return `${cleanText.trimEnd()}\n\n## 变更登记\n- ${entryLine}\n`;
   }
-  const idx = match.index + match[0].length;
+  const idx = body.length + register.split(/\r?\n/, 1)[0].length;
   const before = cleanText.slice(0, idx);
   const after = cleanText.slice(idx);
   const nextHeading = after.search(/\n##\s+/);
@@ -244,7 +242,11 @@ function updateChangeRegister(cleanText, entryLine, maxEntries = 12) {
 /**
  * 写入活跃台账（支持 append / replace，带 ifRevision / ifMatch 冲突保护与防互吞合并）
  */
-export function writeActiveLedger(projectRoot, {
+export function writeActiveLedger(projectRoot, options) {
+  return withProjectWriter(projectRoot, () => writeActiveLocked(projectRoot, options));
+}
+
+function writeActiveLocked(projectRoot, {
   mode = "append",
   content = "",
   summary = "更新台账",
@@ -331,7 +333,8 @@ export function writeActiveLedger(projectRoot, {
     };
   }
 
-  backupBeforeWrite(paths.memoryRoot, paths.activePath, "active");
+  const backup = backupBeforeWrite(paths.memoryRoot, paths.activePath, "active");
+  if (!backup.ok) return { ok: false, error: backup.error };
   writeFileAtomic(paths.activePath, finalRaw);
   manifest.revision = nextRev;
   manifest.lastWriterConversationId = conversationId;
@@ -389,7 +392,11 @@ export function editActiveLedgerSection(projectRoot, { sectionKey, newSectionTex
 /**
  * 追加回合流水（JOURNAL.md 只追加、绝不覆盖历史）
  */
-export function appendJournalEntry(projectRoot, { content, conversationId = "unknown" }) {
+export function appendJournalEntry(projectRoot, options) {
+  return withProjectWriter(projectRoot, () => appendJournalLocked(projectRoot, options));
+}
+
+function appendJournalLocked(projectRoot, { content, conversationId = "unknown" }) {
   const manifest = readManifest(projectRoot);
   if (!manifest) throw new Error("项目尚未初始化台账。");
   const paths = resolveProjectPaths(projectRoot, manifest);
@@ -418,12 +425,17 @@ export function appendJournalEntry(projectRoot, { content, conversationId = "unk
 /**
  * 归档活跃台账旧条目（只追加、不删除；内置 D287 归档真实性守卫）
  */
-export function archiveActiveEntries(projectRoot, {
+export function archiveActiveEntries(projectRoot, options) {
+  return withProjectWriter(projectRoot, () => archiveActiveLocked(projectRoot, options));
+}
+
+function archiveActiveLocked(projectRoot, {
   entriesText,
   remainingActiveText = null,
   reason = "常规归档",
   conversationId = "unknown",
   verifySource = false,
+  ifMatch = null,
 } = {}) {
   const manifest = readManifest(projectRoot);
   if (!manifest) throw new Error("项目尚未初始化台账。");
@@ -431,7 +443,9 @@ export function archiveActiveEntries(projectRoot, {
   assertRoleSafe(paths.memoryRoot, manifest, "active", paths.activePath, { writing: false });
   const settings = resolveEffectiveSettings(manifest);
 
-  const priorActiveClean = stripFingerprints(readTextSafe(paths.activePath) || "");
+  const priorRaw = readTextSafe(paths.activePath) || "";
+  if (ifMatch && computeEtag(priorRaw) !== ifMatch) return { ok: false, conflict: true, error: '台账内容已变更，请重新预览。' };
+  const priorActiveClean = stripFingerprints(priorRaw);
   if (!String(entriesText ?? "").trim()) {
     return { ok: false, error: "拒绝归档空内容（entriesText 不能为空白）。" };
   }
@@ -442,10 +456,13 @@ export function archiveActiveEntries(projectRoot, {
 
   const subdir = getArchiveSubdir(new Date(), manifest.archiveWeekMode || "month");
   const targetDir = path.join(paths.archiveDir, subdir);
+  if (!isUnderReal(paths.archiveDir, targetDir)) throw Error('归档子目录越界');
   ensureDir(targetDir);
   const now = formatLocalTime(new Date(), true);
   const fileName = `${now.slice(0, 10)}-archive.md`;
   const archiveFile = path.join(targetDir, fileName);
+  if (!isUnderReal(paths.archiveDir, archiveFile)) throw Error('归档文件越界');
+  assertRoleSafe(paths.memoryRoot, manifest, 'archive', archiveFile, { writing: true });
 
   const prevArchive = stripFingerprints(readTextSafe(archiveFile) || `# 台账归档 · ${subdir}\n`).trimEnd();
   const block = `\n\n## 归档批次 ${now}（${reason}）\n\n${String(entriesText || "").trim()}\n`;
@@ -466,7 +483,9 @@ export function archiveActiveEntries(projectRoot, {
       content: remainingActiveText,
       summary: `归档至 ${archiveKey}：${reason}`,
       conversationId,
+      ifMatch: computeEtag(priorRaw),
     });
+    if (!activeResult.ok) return { ...activeResult, archiveWritten: true, archiveKey };
   }
 
   appendActivityLog(projectRoot, "L0", {

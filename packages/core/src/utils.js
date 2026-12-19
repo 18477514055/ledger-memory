@@ -219,9 +219,9 @@ export function getLegacyDataDirs() {
  */
 export function normalizeSessionKey(conversationId, platform = null) {
   const cid = String(conversationId || "default").trim() || "default";
-  if (!platform || cid.includes(":")) return cid;
+  if (!platform) return cid;
   const p = String(platform).trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
-  return p ? `${p}:${cid}` : cid;
+  return p && !cid.startsWith(`${p}:`) ? `${p}:${cid}` : cid;
 }
 
 const SLEEP_BUF = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
@@ -369,6 +369,17 @@ export async function withFileLockAsync(lockName, fn, { timeoutMs = 2000, staleM
 export function normalizePathKey(p) {
   const resolved = resolveRealSafe(p).replace(/\\/g, "/").replace(/\/+$/, "");
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+// Synchronous only. A block archive calls writeActiveLedger inside the same transaction.
+const activeWriters = new Set();
+export function withProjectWriter(root, fn) {
+  const key = `writer-${shaHex(normalizePathKey(root))}`;
+  if (activeWriters.has(key)) return fn();
+  return withFileLock(key, () => {
+    activeWriters.add(key);
+    try { return fn(); } finally { activeWriters.delete(key); }
+  }, { timeoutMs: 5000, staleMs: 120000 });
 }
 
 /** 统计文本行数 */

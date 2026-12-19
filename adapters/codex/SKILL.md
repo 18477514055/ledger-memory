@@ -1,22 +1,14 @@
 ---
 name: ledger-memory
-description: 项目台账（Ledger Memory V4/V3）跨平台工作流纪律：跨对话/跨模型/跨 Agent 共享项目进度记忆，使用 23 个 MCP 工具读写台账、决策卡、目标树、经验教训与 L0-L4 活动日志。
+description: 使用 ledger_memory MCP 维护跨会话项目台账；用于恢复进度、查找既有决策、记录变更与教训、压缩前分流、V5 热状态和交接。
 ---
 
-# 项目台账（Ledger Memory · Codex 适配）
+# Codex 项目台账工作流
 
-本技能由 `codex-ledger-memory` 安装，与本地 `ledger_memory` MCP 服务及生命周期 Hooks 协同工作。
+1. **先核对项目。** 调用 `ledger_status` 核对项目根、协议与 revision；没有台账时先判断是否需要长期维护。若已存在旧清单，直接兼容使用，不重建、不自动迁移。
+2. **按需回查。** 启动和每次用户提交时会收到上下文；V5 动态召回的命中只是线索。先用 `ledger_search` 精确检索符号、文件名和卡号，再用 `ledger_read` 指定 `entry` 核对原文。压后如有疑点，用 `ledger_recall` 查原始记录。钩子缺失时主动读取 `active`、目标和相关卡片。
+3. **写前读，冲突重读。** 替换活跃台账前取当前 revision，增量内容优先 `mode:"append"`；使用工具返回的 `ifRevision` 或 `etag` 并遵循实际参数说明。不要把新的 revision 套在未经复核的旧稿上。可用 V5 时用 `hotState` 标明当前落点和下一步。
+4. **先记后压。** 修改工作区或形成重要结论后用 `ledger_write` 更新现状，`ledger_log_write` 记 L1 小结，`ledger_triage` 分流必须保留、可回查和已过期的信息。L1 不替代活跃台账。失败、预览和跳过不算写成功。收到 Stop 提醒时检查本轮欠项，完成后再结束；不要为了通过检查虚构变更。
+5. **原则须由用户决定。** 不直接改写 `PRINCIPLES.md` 或项目另行指定的原则文件；通过 `ledger_propose_principle` 提议，未批准前不宣称生效。只在用户明确同意并且宿主支持时使用 `ledger_principles_access`。
 
-## 核心纪律
-1. **先读后写**：替换活跃台账前必须先调用 `ledger_read` 获取 `revision` / `etag`；增量更新优先 `mode: "append"`。
-2. **先记后压**：修改代码或达成关键决策后，及时调用 `ledger_write` 与 `ledger_log_write`（L1 回合小结）。
-3. **原则物理防线**：`PRINCIPLES.md` 严禁直接修改，只能调用 `ledger_propose_principle` 提议；`PreToolUse` Hook 会物理阻断直接改写。
-4. **V4 中立协议**：新建项目默认 `.ledger-memory.json` + `<项目名>-ledger-memory/`，100% 向下兼容旧 `.dsh-ledger.json`；可用 `ledger_migrate({ op: "v4", dryRun: true })` 渐进升级。
-
-## 可视化看板与同系列产品
-- 如需可视化编辑看板、各平台独立配置与跨平台工具审计，请下载桌面端 **「记忆枢纽（Ledger Core）」**：
-  - GitHub Releases 下载与更新：https://github.com/18477514055/ledger-memory/releases
-- 获取与更新本插件及同系列插件（DSH / Antigravity / Codex / Pi）：
-  - 国内高速镜像：`npm install -g codex-ledger-memory --registry=https://registry.npmmirror.com`
-  - 官方 npm 源：`npm install -g codex-ledger-memory`
-  - 跨平台统一主仓库：https://github.com/18477514055/ledger-memory
+若 `/mcp` 中没有 `ledger_memory`，或 `/hooks` 显示未信任，告知用户检查安装、启用状态与命令路径；不要替用户批准。宿主钩子不是完整对话备份，不把未核实的摘要当作证据。

@@ -99,7 +99,7 @@ export function getWorkbenchBootstrap({ projectRoot = null, conversationId = nul
 }
 
 /** 列出指定项目的六类核心记忆目录 */
-export function listCoreMemoryItems(projectRoot, kind = "all", filter = "") {
+export function listCoreMemoryItems(projectRoot, kind = "all", filter = "", { includeRetired = false } = {}) {
   const manifest = readManifest(projectRoot);
   if (!manifest) return { ok: false, error: "项目尚未初始化台账。", items: [] };
 
@@ -120,13 +120,17 @@ export function listCoreMemoryItems(projectRoot, kind = "all", filter = "") {
   }
   for (const ck of ["decisions", "goals", "lessons"]) {
     if (kind === "all" || kind === ck) {
-      for (const card of listCards(projectRoot, ck)) {
+      for (const card of listCards(projectRoot, ck, { includeRetired })) {
         items.push({
           kind: ck,
           key: card.key,
           title: card.title,
           etag: card.etag,
           updatedAt: card.updatedAt,
+          v5Status: card.v5.status,
+          statusLabel: card.v5.statusLabel,
+          replacedBy: card.v5.replacedBy,
+          isRetired: card.isRetired,
           isDeprecated: card.isDeprecated,
           stars: card.stars,
           editable: true,
@@ -136,7 +140,7 @@ export function listCoreMemoryItems(projectRoot, kind = "all", filter = "") {
   }
 
   const filtered = f
-    ? items.filter((x) => `${x.key} ${x.title}`.toLowerCase().includes(f))
+    ? items.filter((x) => [x.key, x.title, x.v5Status, x.statusLabel].join(" ").toLowerCase().includes(f))
     : items;
 
   return { ok: true, total: filtered.length, items: filtered };
@@ -185,6 +189,10 @@ export function getMemoryItemDetail(projectRoot, kind, key, sectionKey = null) {
       key: card.key,
       title: card.title,
       fields: card.fields,
+      v5: card.v5,
+      v5Status: card.v5.status,
+      isRetired: card.isRetired,
+      replacedBy: card.v5.replacedBy,
       body: card.body,
       content: card.rawClean,
       etag: card.etag,
@@ -209,6 +217,8 @@ export function saveOrPreviewMemoryItem(projectRoot, {
   fields,
   body,
   content,
+  v5,
+  reason,
   ifMatch,
   preview = false,
   conversationId = "board",
@@ -262,6 +272,9 @@ export function saveOrPreviewMemoryItem(projectRoot, {
       fields,
       body,
       content,
+      v5,
+      reason,
+      conversationId,
       ifMatch,
       preview,
       preserveUnknownFields: true,

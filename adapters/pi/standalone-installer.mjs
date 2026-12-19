@@ -55,7 +55,7 @@ const installedCore = path.join(extDir, "ledger-core.mjs");
 fs.copyFileSync(path.join(pkgRoot, "dist", "ledger-core.mjs"), installedCore);
 
 const coreEntry = installedCore.replace(/\\/g, "/");
-const srcTs = fs.readFileSync(path.join(pkgRoot, "ext", "index.ts"), "utf8").replace("__LEDGER_CORE_ENTRY__", coreEntry);
+const srcTs = fs.readFileSync(path.join(pkgRoot, "ext", "index.ts"), "utf8").replace('"__LEDGER_CORE_ENTRY__"', () => JSON.stringify(coreEntry));
 writeAtomic(path.join(extDir, "index.ts"), srcTs);
 writeAtomic(
   path.join(extDir, "manifest.json"),
@@ -64,6 +64,7 @@ writeAtomic(
       name: "pi-ledger-memory",
       version: pkgMeta.version,
       protocolV4: true,
+      protocolV5: true,
       daemonBridge: true,
       coreEntry,
       installedAt: new Date().toISOString(),
@@ -84,6 +85,7 @@ writeAtomic(
   piCfgPath,
   JSON.stringify(
     {
+      ...prevCfg,
       enabled: prevCfg.enabled !== false,
       version: pkgMeta.version,
       updatedAt: new Date().toISOString(),

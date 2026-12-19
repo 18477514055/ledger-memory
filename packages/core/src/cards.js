@@ -13,10 +13,16 @@ import {
   ensureDir,
   formatLocalTime,
   isUnderReal,
+  withProjectWriter,
   readTextSafe,
   writeFileAtomic,
 } from "./utils.js";
-import { stampFingerprint, stripFingerprints } from "./fingerprint.js";
+import { extractFingerprint, stampFingerprint, stripFingerprints } from "./fingerprint.js";
+import { readFingerprint3, readLocalCard, verifySeal } from "./v5-io.js";
+import {
+  applyV5HeaderToText, markV5CardSuperseded, parseV5Header,
+  v5NormalizeList, v5NormalizeStatus, v5StatusSpecOf, V5_CONFIDENCE_LIST,
+} from "./v5-protocol.js";
 import { fingerprintBrandOf } from "./protocol.js";
 import { locateRelocatedMemoryFile, resolveProjectPaths, readManifest } from "./project.js";
 import { resolveEffectiveSettings } from "./settings.js";
@@ -24,6 +30,7 @@ import { backupBeforeWrite } from "./backup.js";
 import { refuseMemoryRoleCollision } from "./memory-role-guard.js";
 
 const SAFE_CARD_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+const REPEATED_FIELDS = new Set(["相关文件", "关键结果", "教训"]);
 
 export function isSafeCardKey(key) {
   return typeof key === "string" && SAFE_CARD_KEY_RE.test(key) && !key.includes("..");
@@ -80,7 +87,7 @@ export function validateCardFields(fields) {
     if (typeof v === "object") {
       return { ok: false, error: `字段「${key}」的值不支持嵌套对象或数组，请使用纯文本。` };
     }
-    const val = String(v).replace(/\r?\n/g, " ").trim();
+    const val = REPEATED_FIELDS.has(key) ? String(v).trim() : String(v).replace(/[\r\n]+/g, " ").trim();
     if (val !== "") clean[key] = val;
   }
   return { ok: true, fields: clean };
@@ -117,10 +124,22 @@ function normalizeGoalStatusLabel(rawStatus) {
   return GOAL_STATUS_LABEL.active;
 }
 
-/** 解析卡片 Markdown 文本为结构化字段（100% 兼容 DSH 原生协议与旧格式） */
+// 仅分离文首 YAML 和标题紧邻的协议块。正文中的分隔线、普通引用及示例不属于抬头。
+function splitCardHeader(clean) {
+  const front = clean.match(/^---\n[\s\S]*?\n---(?:\n|$)/)?.[0] || "";
+  const text = clean.slice(front.length).trimStart();
+  const heading = text.match(/^#{1,3}[ \t]+[^\n]*(?:\n|$)/)?.[0] || "";
+  const tail = text.slice(heading.length);
+  const callout = tail.match(/^(?:[ \t]*\n)*(?=>[ \t]*\*\*V5抬头\*\*)(?:>[ \t]*\*\*(?:V5抬头|范围与触发|替代关系|结论与边界|进度与去向|为何如此[^*\n]*)\*\*[ \t]*[:：][^\n]*(?:\n|$))+(?:[ \t]*---[ \t]*(?:\n|$))?/)?.[0] || "";
+  return { front, heading, callout, rest: tail.slice(callout.length) };
+}
+
+/** 解析卡片 Markdown 文本为结构化字段（兼容 DSH 原生协议与旧格式） */
 export function parseCardContent(rawText, fallbackKey = "") {
   const clean = stripFingerprints(rawText || "").trim();
-  const lines = clean.split(/\r?\n/);
+  const v5 = parseV5Header(rawText);
+  const { heading, rest } = splitCardHeader(clean);
+  const lines = (heading + rest).split("\n");
   let title = fallbackKey;
   let startIdx = 0;
   const fields = {};
@@ -179,7 +198,7 @@ export function parseCardContent(rawText, fallbackKey = "") {
     if (fm) {
       const k = fm[1].trim();
       const v = fm[2].trim();
-      fields[k] = v;
+      fields[k] = REPEATED_FIELDS.has(k) && fields[k] ? `${fields[k]}\n${v}` : v;
       if (k === "title" && v) title = v;
       if (k === "标题" && v) title = v;
       if (k === "parent") fields["父目标"] = v === "-" || v === "无" ? "" : v;
@@ -191,7 +210,8 @@ export function parseCardContent(rawText, fallbackKey = "") {
 
   const body = lines.slice(bodyStart).join("\n").trim();
   const statusText = `${title} ${fields["状态"] || ""} ${fields["status"] || ""}`;
-  const isDeprecated = /作废|deprecated|已废弃|已放弃|已取消/i.test(statusText);
+  const isRetired = v5.status === "superseded" || v5.status === "deprecated";
+  const isDeprecated = v5.isV5 ? isRetired : /作废|deprecated|已废弃|已放弃|已取消/i.test(statusText);
   const starFromField = typeof fields["星级"] === "string"
     ? ((fields["星级"].match(/★/g) || []).length || Number(fields["星级"]) || 0)
     : Number(fields["星级"] || fields["stars"] || 0);
@@ -202,6 +222,10 @@ export function parseCardContent(rawText, fallbackKey = "") {
     title,
     fields,
     body,
+    v5,
+    v5Status: v5.status,
+    replacedBy: v5.replacedBy,
+    isRetired,
     isDeprecated,
     stars: Math.min(5, Math.max(0, starCount)),
     rawClean: clean,
@@ -213,6 +237,7 @@ export function renderCardMarkdown(kind, key, { title, fields = {}, body = "" })
   const oneLine = (v) => String(v ?? "").replace(/\s*\r?\n\s*/g, " ").trim();
   const safeTitle = oneLine(title || key);
   const f = fields && typeof fields === "object" ? { ...fields } : {};
+  const repeated = (label) => String(f[label] ?? "").split(/[\r\n]+/).map(oneLine).filter(Boolean).map((v) => `- ${label}: ${v}`);
 
   if (kind === "goals") {
     const statusLabel = normalizeGoalStatusLabel(f["状态"] || f["status"]);
@@ -224,8 +249,7 @@ export function renderCardMarkdown(kind, key, { title, fields = {}, body = "" })
       `- title: ${safeTitle.replace(new RegExp(`^${key}\\s*[·\\-:]\\s*`), "") || safeTitle}`,
       `- 更新于: ${updatedAt}`,
     ];
-    if (oneLine(f["关键结果"])) lines.push(`- 关键结果: ${oneLine(f["关键结果"])}`);
-    if (oneLine(f["教训"])) lines.push(`- 教训: ${oneLine(f["教训"])}`);
+    lines.push(...repeated("关键结果"), ...repeated("教训"));
     const skip = new Set(["状态", "status", "父目标", "parent", "title", "更新于", "updated", "关键结果", "教训", "日期"]);
     for (const [k, v] of Object.entries(f)) {
       if (!skip.has(k) && oneLine(v) !== "") lines.push(`- ${k}: ${oneLine(v)}`);
@@ -250,7 +274,7 @@ export function renderCardMarkdown(kind, key, { title, fields = {}, body = "" })
     if (oneLine(f["出处"])) lines.push(`- 出处: ${oneLine(f["出处"])}`);
     if (oneLine(f["正解"])) lines.push(`- 正解: ${oneLine(f["正解"])}`);
     if (oneLine(f["适用范围"])) lines.push(`- 适用范围: ${oneLine(f["适用范围"])}`);
-    if (oneLine(f["相关文件"])) lines.push(`- 相关文件: ${oneLine(f["相关文件"])}`);
+    lines.push(...repeated("相关文件"));
     const atVal = oneLine(f["时间"] || f["日期"] || formatLocalTime(new Date(), false).slice(0, 10));
     lines.push(`- 时间: ${atVal}`);
     const skip = new Set(["类型", "分类", "kind", "标题", "现象", "根因", "出处", "正解", "适用范围", "相关文件", "时间", "日期"]);
@@ -275,8 +299,22 @@ export function renderCardMarkdown(kind, key, { title, fields = {}, body = "" })
   return parts.join("\n") + "\n";
 }
 
+// 无指纹老卡可读写；已存在的三载体必须同时通过身份和正文校验，不能靠编辑认领外来卡。
+function checkCardFingerprint(raw, kind, key, projectId) {
+  const fp = readFingerprint3(raw);
+  if (!fp.ok) return fp.all || fp.corrupt ? fp : { ok: true };
+  if ((projectId && fp.id.project !== projectId) || (fp.id.kind && fp.id.kind !== kind) || fp.id.key !== key) {
+    return { ok: false, reason: `原指纹与项目、卡类或键不符：${kind}/${key}` };
+  }
+  if (fp.seal) {
+    const seal = verifySeal(raw, fp);
+    if (!seal.ok) return seal;
+  }
+  return fp;
+}
+
 /** 列出某类别下所有卡片（跳过 _INDEX.md 与 DSH 原生 INDEX.md 缓存索引） */
-export function listCards(projectRoot, kind) {
+export function listCards(projectRoot, kind, { includeRetired = false } = {}) {
   const manifest = readManifest(projectRoot);
   if (!manifest) return [];
   const dir = getCardDir(projectRoot, manifest, kind);
@@ -290,9 +328,11 @@ export function listCards(projectRoot, kind) {
   for (const ent of entries) {
     const key = ent.name.replace(/\.md$/i, "");
     const absPath = path.join(dir, ent.name);
-    const raw = readTextSafe(absPath) || "";
+    const raw = readLocalCard(absPath, { manifest }, kind);
+    if (raw === undefined) continue;
     const stat = fs.statSync(absPath);
     const parsed = parseCardContent(raw, key);
+    if (!includeRetired && parsed.isRetired) continue;
     cards.push({
       kind,
       key,
@@ -333,7 +373,9 @@ export function readCard(projectRoot, kind, key) {
   const guard = refuseMemoryRoleCollision(paths.memoryRoot, manifest, kind, filePath, { writing: false });
   if (!guard.ok) throw new Error(guard.reason);
 
-  const raw = readTextSafe(filePath) || "";
+  const raw = fs.readFileSync(filePath, "utf8");
+  const fp = checkCardFingerprint(raw, kind, key, manifest.projectId);
+  if (!fp.ok) throw new Error(fp.reason);
   const stat = fs.statSync(filePath);
   const parsed = parseCardContent(raw, key);
   return {
@@ -352,25 +394,45 @@ export function readCard(projectRoot, kind, key) {
 }
 
 /** 计算下一个默认卡片编号（D<n> / g<n> / L<n>） */
-export function nextCardKey(projectRoot, kind) {
-  const prefix = kind === "decisions" ? "D" : kind === "goals" ? "g" : "L";
-  const cards = listCards(projectRoot, kind);
+export function nextCardKey(projectRoot, kind, type) {
+  const prefix = kind === "decisions" ? "D" : kind === "goals" ? "g" : type === "经验" ? "E" : "L";
+  // 文件名独立占号：隐藏、退役、损坏或异项目的卡片同样不得复用。
+  const manifest = readManifest(projectRoot);
+  if (!manifest) throw new Error("项目尚未初始化台账。");
+  const dir = getCardDir(projectRoot, manifest, kind);
   let maxNum = 0;
-  const re = new RegExp(`^${prefix}(\\d+)$`, "i");
-  for (const c of cards) {
-    const m = c.key.match(re);
+  const re = new RegExp(`^${prefix}(\\d+)\\.md$`, "i");
+  for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+    const m = name.match(re);
     if (m) maxNum = Math.max(maxNum, Number(m[1]));
   }
+  if (!Number.isSafeInteger(maxNum + 1)) throw new Error("无法安全分配下一张卡片编号。");
   return `${prefix}${maxNum + 1}`;
 }
 
+// 结构化编辑不把 V5 抬头当正文。没有显式更新抬头时保留其原文和用户 YAML。
+function preserveCardHeader(markdown, previous) {
+  if (!previous) return markdown;
+  const old = splitCardHeader(previous.rawClean);
+  const next = splitCardHeader(markdown);
+  const front = next.front || old.front;
+  const callout = next.callout || old.callout;
+  const heading = next.heading || (callout ? old.heading : "");
+  return [front, heading, callout, next.rest].filter(Boolean).map((s) => s.endsWith("\n") ? s : `${s}\n`).join("");
+}
+
 /**
- * 写入/更新单张卡片（支持 preview 模式、CAS ifMatch 校验、跨角色守卫、热覆盖备份与自动三处指纹）
+ * 写入/更新单张卡片。payload.v5 是增量抬头，单独传入时只改抬头；
+ * 显式 supersedes 在主卡成功保存后回写，结果逐项列在 supersedeResults 中。
  */
 export function writeCard(projectRoot, kind, key, payload = {}) {
+  return withProjectWriter(projectRoot, () => writeCardLocked(projectRoot, kind, key, payload));
+}
+
+function writeCardLocked(projectRoot, kind, key, payload) {
   const manifest = readManifest(projectRoot);
   if (!manifest) throw new Error("项目尚未初始化台账。");
-  const finalKey = key || nextCardKey(projectRoot, kind);
+  const finalKey = key || nextCardKey(projectRoot, kind, payload.fields?.["类型"]);
   if (!isSafeCardKey(finalKey)) throw new Error(`非法卡片编号: ${finalKey}`);
   if (payload.expectedKey && payload.expectedKey !== finalKey) {
     return {
@@ -381,7 +443,6 @@ export function writeCard(projectRoot, kind, key, payload = {}) {
 
   const paths = resolveProjectPaths(projectRoot, manifest);
   const dir = getCardDir(projectRoot, manifest, kind);
-  ensureDir(dir);
   const filePath = path.join(dir, `${finalKey}.md`);
   if (!isUnderReal(dir, filePath)) throw new Error("安全拒绝：卡片路径越界。");
   const guard = refuseMemoryRoleCollision(paths.memoryRoot, manifest, kind, filePath, { writing: true });
@@ -392,7 +453,7 @@ export function writeCard(projectRoot, kind, key, payload = {}) {
   const prevEtag = exists ? computeEtag(prevRaw) : null;
 
   // CAS 冲突保护
-  if (payload.ifMatch && exists && payload.ifMatch !== prevEtag) {
+  if (payload.ifMatch && payload.ifMatch !== prevEtag) {
     return {
       ok: false,
       conflict: true,
@@ -401,31 +462,113 @@ export function writeCard(projectRoot, kind, key, payload = {}) {
     };
   }
 
+  const fp = checkCardFingerprint(prevRaw, kind, finalKey, manifest.projectId);
+  if (!fp.ok) return { ok: false, error: fp.reason };
+  const previous = exists ? parseCardContent(prevRaw, finalKey) : null;
+  const reason = String(payload.reason ?? "").replace(/[\r\n]+/g, " ").trim();
+  let patch = payload.v5;
+  if (patch !== undefined && (!patch || typeof patch !== "object" || Array.isArray(patch))) {
+    return { ok: false, error: "v5 必须为抬头字段对象。" };
+  }
+  // 老卡详情中的 legacy 是只读诊断，不是 11 态之一；原样回传不能隐式升级。
+  if (previous?.v5.legacy && patch?.legacy && patch.status === "legacy") patch = undefined;
   let markdown;
   if (typeof payload.content === "string" && payload.content.trim() !== "" && !payload.fields) {
-    markdown = payload.content.trim() + "\n";
+    markdown = stripFingerprints(payload.content).trim() + "\n";
+  } else if (previous && !payload.fields && (!payload.title || payload.title === previous.title) && payload.body === undefined && !payload.status) {
+    markdown = previous.rawClean + "\n";
   } else {
     const validated = validateCardFields(payload.fields);
     if (!validated.ok) {
       return { ok: false, error: validated.error };
     }
-    const existingFields = exists && payload.preserveUnknownFields !== false
-      ? parseCardContent(prevRaw, finalKey).fields
-      : {};
+    const existingFields = previous && payload.preserveUnknownFields !== false ? previous.fields : {};
     const fields = { ...existingFields, ...validated.fields };
+    // 省略字段表示保留，显式空串用于清除旧的可选字段。
+    for (const name of ["现象", "正解", "适用范围", "相关文件", "关键结果", "教训"]) {
+      if (payload.fields?.[name] === "") delete fields[name];
+    }
     if (!fields["日期"] && !exists) fields["日期"] = formatLocalTime(new Date(), false).slice(0, 10);
-    if (kind === "goals" && !fields["状态"]) fields["状态"] = payload.status || "进行中";
+    if (kind === "goals") {
+      fields["状态"] = payload.status || validated.fields["状态"] || validated.fields.status || fields["状态"] || "进行中";
+      if (validated.fields.parent && !validated.fields["父目标"]) fields["父目标"] = validated.fields.parent;
+    }
     markdown = renderCardMarkdown(kind, finalKey, {
-      title: payload.title || finalKey,
+      title: payload.title || validated.fields["标题"] || validated.fields.title || previous?.title || finalKey,
       fields,
-      body: payload.body ?? payload.content ?? "",
+      body: payload.body ?? (payload.content === previous?.rawClean ? previous?.body : payload.content) ?? previous?.body ?? "",
     });
+    // V2 单文件切出的首卡常有 # 说明及注释，不能随结构化编辑一起丢失。
+    if (previous) {
+      const prior = splitCardHeader(previous.rawClean);
+      const text = prior.heading + prior.rest;
+      const at = text.search(/^##\s+(?:目标\s+|经验\s+|教训\s+|D\d+\b)/m);
+      if (at > 0) markdown = text.slice(0, at) + markdown;
+    }
+  }
+
+  markdown = preserveCardHeader(markdown, previous);
+  const header = parseV5Header(markdown);
+  if (!exists && manifest.protocolVersion >= 5 && !header.isV5) patch ??= {};
+  if (reason && exists && !patch?.progress) {
+    const action = patch?.status === "deprecated" ? "已退役" : "已纠偏";
+    patch = { ...patch, progress: `${action}：${reason}` };
+  }
+  // 修正原文时同步由正文派生的旧摘要；独立撰写的摘要不随普通看板编辑改变。
+  if (kind === "lessons" && previous && (patch || header.isV5)) {
+    const next = parseCardContent(markdown, finalKey);
+    const oldFix = previous.fields["正解"] || previous.title;
+    const newFix = next.fields["正解"] || next.title;
+    if (!patch?.summary && newFix !== oldFix && (reason || header.summary === oldFix)) {
+      patch = { ...patch, summary: newFix };
+    }
+    const oldCause = previous.fields["根因"] || previous.fields["出处"];
+    const newCause = next.fields["根因"] || next.fields["出处"];
+    if (!patch?.rationale && newCause && newCause !== oldCause && (reason || header.rationale === oldCause)) {
+      patch = { ...patch, rationale: newCause };
+    }
+    if (patch?.scope === undefined && previous.fields["适用范围"] !== next.fields["适用范围"]) {
+      patch = { ...patch, scope: next.fields["适用范围"] ? [next.fields["适用范围"]] : [] };
+    }
+    if (patch?.files === undefined && previous.fields["相关文件"] !== next.fields["相关文件"]) {
+      patch = { ...patch, files: next.fields["相关文件"]?.split("\n") || [] };
+    }
+  }
+  if (patch?.status !== undefined && !v5NormalizeStatus(patch.status)) return { ok: false, error: "非法 V5 status。" };
+  if (patch?.confidence !== undefined && !V5_CONFIDENCE_LIST.includes(patch.confidence)) return { ok: false, error: "非法 V5 confidence。" };
+  const status = v5NormalizeStatus(patch?.status) || (header.isV5 ? header.status : "active");
+  const label = patch?.customLabel ?? header.customLabel;
+  if (patch && status === "custom" && (typeof label !== "string" || !label.trim() || /[\r\n`）]/.test(label))) {
+    return { ok: false, error: "自定义状态需要 customLabel。" };
+  }
+  // 看板可能随普通编辑回传完整抬头。不能反复改写已处理的旧卡、覆盖其原始备份。
+  const supersedes = v5NormalizeList(patch?.supersedes, 8)
+    .filter((oldKey) => !previous?.v5.supersedes.includes(oldKey));
+  for (const oldKey of supersedes) {
+    if (!isSafeCardKey(oldKey) || oldKey.toLowerCase() === finalKey.toLowerCase()) {
+      return { ok: false, error: `非法替代目标：${oldKey}` };
+    }
+    const oldGuard = refuseMemoryRoleCollision(paths.memoryRoot, manifest, kind, path.join(dir, `${oldKey}.md`), { writing: true });
+    if (!oldGuard.ok) return { ok: false, error: oldGuard.reason };
   }
 
   const settings = resolveEffectiveSettings(manifest);
-  const finalRaw = settings.autoStampFingerprint && manifest.projectId
-    ? stampFingerprint(markdown, { kind, project: manifest.projectId, key: finalKey, brand: fingerprintBrandOf(manifest) })
+  const identity = (fp.id || (settings.autoStampFingerprint && manifest.projectId))
+    ? { kind, project: manifest.projectId || fp.id.project, key: finalKey }
+    : undefined;
+  const brand = fp.id ? extractFingerprint(prevRaw)?.brand : fingerprintBrandOf(manifest);
+  let finalRaw = identity
+    ? stampFingerprint(markdown, { ...identity, brand })
     : markdown;
+  if (patch) {
+    finalRaw = applyV5HeaderToText(finalRaw, { ...patch, status }, identity);
+    markdown = stripFingerprints(finalRaw).trimEnd() + "\n";
+  }
+  const v5 = parseV5Header(finalRaw);
+  const verified = checkCardFingerprint(finalRaw, kind, finalKey, manifest.projectId);
+  if (!verified.ok || (identity && !verified.seal) || (patch && v5.status !== status)) {
+    return { ok: false, error: verified.reason || "新抬头或指纹校验失败。" };
+  }
 
   if (payload.preview) {
     return {
@@ -434,21 +577,39 @@ export function writeCard(projectRoot, kind, key, payload = {}) {
       kind,
       key: finalKey,
       formatted: markdown,
+      v5,
+      v5Status: v5.status,
       etag: computeEtag(finalRaw),
     };
   }
 
   let backupPath = null;
-  if (exists && payload.createBackup !== false) {
+  if (exists && (payload.createBackup !== false || patch || previous.v5.isV5)) {
     const bak = backupBeforeWrite(paths.memoryRoot, filePath, kind);
-    backupPath = bak?.backupPath || null;
+    if (!bak.ok || bak.skipped) return { ok: false, error: `备份失败：${bak.error || "原卡已变更"}` };
+    backupPath = bak.backupPath;
+  }
+  if (readTextSafe(filePath) !== (exists ? prevRaw : null)) {
+    return { ok: false, conflict: true, error: "原卡已变更，请重新读取。" };
   }
   writeFileAtomic(filePath, finalRaw);
+  const supersedeResults = supersedes.map((oldKey) => ({
+    key: oldKey,
+    ...markV5CardSuperseded({
+      memBase: paths.memoryRoot, dirRel: path.relative(paths.memoryRoot, dir), kind,
+      oldKey, newKey: finalKey, projectId: manifest.projectId, reason,
+    }),
+  }));
 
   return {
     ok: true,
     kind,
     key: finalKey,
+    v5,
+    v5Status: v5.status,
+    supersedeResults,
+    superseded: supersedeResults.filter((s) => s.ok).map((s) => s.key),
+    ...(supersedeResults.some((s) => !s.ok) ? { partial: true, warning: "主卡已保存，部分旧卡回写失败，请检查 supersedeResults。" } : {}),
     absPath: filePath,
     etag: computeEtag(finalRaw),
     created: !exists,
@@ -457,8 +618,9 @@ export function writeCard(projectRoot, kind, key, payload = {}) {
 }
 
 /** 渲染目标树摘要（按父节点 parent 串联成树） */
-export function renderGoalTree(projectRoot) {
-  const goals = listCards(projectRoot, "goals");
+export function renderGoalTree(projectRoot, { includeRetired = false } = {}) {
+  const goals = listCards(projectRoot, "goals", { includeRetired })
+    .filter((g) => includeRetired || v5StatusSpecOf(g.v5.status).inRegularMap);
   if (goals.length === 0) return { goals: [], markdown: "（当前无目标树卡片）" };
 
   const byKey = new Map(goals.map((g) => [g.key, { ...g, children: [] }]));
@@ -476,7 +638,8 @@ export function renderGoalTree(projectRoot) {
   const lines = [];
   function walk(node, depth) {
     const indent = "  ".repeat(depth);
-    const status = node.fields["状态"] || node.fields["status"] || "进行中";
+    const status = node.v5.isV5 && node.v5.status !== "active"
+      ? node.v5.statusLabel : node.fields["状态"] || node.fields["status"] || "进行中";
     const icon = /完成|done/i.test(status) ? "✅" : /作废|取消/i.test(status) ? "🚫" : /阻塞|blocked/i.test(status) ? "⛔" : "🎯";
     lines.push(`${indent}- ${icon} **${node.key}** · ${node.title.replace(new RegExp(`^${node.key}\\s*[·\\-:]\\s*`), "")}（${status}）`);
     for (const child of node.children) walk(child, depth + 1);
@@ -490,10 +653,11 @@ export function renderGoalTree(projectRoot) {
  * ledger_index：为卡片目录生成多维索引表
  * 权重融合公式（对齐 DSH）：模型判断 3.0 / 新近度 1.5 / 稳定性 0.8 / 星级 1.0，作废卡大幅降权（×0.15）
  */
-export function buildCardIndex(projectRoot, kind = "decisions", { modelScores = {}, writeCache = true } = {}) {
+export function buildCardIndex(projectRoot, kind = "decisions", { modelScores = {}, writeCache = true, includeRetired = false } = {}) {
   const manifest = readManifest(projectRoot);
   if (!manifest) throw new Error("项目尚未初始化台账。");
-  const cards = listCards(projectRoot, kind);
+  const cards = listCards(projectRoot, kind, { includeRetired })
+    .filter((c) => includeRetired || v5StatusSpecOf(c.v5.status).weightMultiplier > 0);
   const now = Date.now();
 
   const ranked = cards.map((card) => {
@@ -506,13 +670,16 @@ export function buildCardIndex(projectRoot, kind = "decisions", { modelScores = 
       : 0.5;
 
     let total = modelScore * 3.0 + recencyScore * 1.5 + stabilityScore * 0.8 + starScore * 1.0;
-    if (card.isDeprecated) total *= 0.15;
+    if (card.v5.isV5) total *= v5StatusSpecOf(card.v5.status).weightMultiplier;
+    else if (card.isDeprecated) total *= 0.15;
 
     return {
       key: card.key,
       title: card.title,
       score: Number(total.toFixed(3)),
       stars: card.stars,
+      v5Status: card.v5.status,
+      statusLabel: card.v5.isV5 ? card.v5.statusLabel : card.isDeprecated ? "已作废" : "生效",
       isDeprecated: card.isDeprecated,
       updatedAt: card.updatedAt,
     };
@@ -524,7 +691,7 @@ export function buildCardIndex(projectRoot, kind = "decisions", { modelScores = 
     "",
     "| 编号 | 综合分 | 星级 | 状态 | 标题 | 更新时间 |",
     "|---|---:|---:|---|---|---|",
-    ...ranked.map((r) => `| ${r.key} | ${r.score} | ${"★".repeat(r.stars) || "-"} | ${r.isDeprecated ? "已作废" : "生效"} | ${r.title.replace(/\|/g, "\\|")} | ${r.updatedAt} |`),
+    ...ranked.map((r) => `| ${r.key} | ${r.score} | ${"★".repeat(r.stars) || "-"} | ${r.statusLabel.replace(/\|/g, "\\|")} | ${r.title.replace(/\|/g, "\\|")} | ${r.updatedAt} |`),
     "",
   ];
   const markdown = lines.join("\n");

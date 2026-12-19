@@ -26,12 +26,13 @@ const bk = backupPluginConfig("pi", [piCfgPath, path.join(extDir, "index.ts")]);
 ensureDir(extDir);
 
 const coreEntry = path.join(repoRoot, "packages", "core", "src", "index.js").replace(/\\/g, "/");
-const srcTs = fs.readFileSync(path.join(__dirname, "index.ts"), "utf8").replace("__LEDGER_CORE_ENTRY__", coreEntry);
+const srcTs = fs.readFileSync(path.join(__dirname, "index.ts"), "utf8").replace('"__LEDGER_CORE_ENTRY__"', () => JSON.stringify(coreEntry));
 writeFileAtomic(path.join(extDir, "index.ts"), srcTs);
 writeJsonAtomic(path.join(extDir, "manifest.json"), {
   name: "pi-ledger-memory",
   version: piPkg.version,
   protocolV4: true,
+  protocolV5: true,
   daemonBridge: true,
   coreEntry,
   installedAt: formatLocalTime(new Date(), true),
@@ -39,6 +40,7 @@ writeJsonAtomic(path.join(extDir, "manifest.json"), {
 
 const prevCfg = readJsonSafe(piCfgPath, {});
 writeJsonAtomic(piCfgPath, {
+  ...prevCfg,
   enabled: prevCfg.enabled !== false,
   version: piPkg.version,
   updatedAt: formatLocalTime(new Date(), true),

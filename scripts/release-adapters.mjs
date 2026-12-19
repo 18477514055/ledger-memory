@@ -29,6 +29,8 @@ const args = process.argv.slice(2);
 const targetArg = args.find((a) => !a.startsWith("--")) || "all";
 const PUSH_GITHUB = args.includes("--push-github");
 const PUBLISH_NPM = args.includes("--publish-npm");
+const SOURCE_ONLY = args.includes("--source-only");
+if (SOURCE_ONLY && (PUSH_GITHUB || PUBLISH_NPM)) throw Error('--source-only is build-only; do not combine with release flags');
 const notesArg = args.find((a) => a.startsWith("--notes="));
 const CUSTOM_NOTES = notesArg ? notesArg.slice("--notes=".length) : "";
 
@@ -264,6 +266,7 @@ async function buildAdapter(esbuild, target) {
   }
   console.log(`  ✅ npm pack 产物结构断言通过（${packedPaths.size} 个文件，必选文件齐全）`);
 
+  if (SOURCE_ONLY) return { target, pkgMeta, outDir };
   // npm publish --dry-run 校验包白名单与 bin 规范
   runCmd(NPM_BIN, ["publish", "--dry-run"], { cwd: outDir });
   console.log(`  ✅ npm publish --dry-run 通过（目录：${path.relative(MONO_ROOT, outDir)}）`);
@@ -344,6 +347,10 @@ for (const t of TARGETS) {
   builtList.push(await buildAdapter(esbuild, t));
 }
 
+if (SOURCE_ONLY) {
+  console.log('Source trees ready; no tag, release, push or npm publish.');
+  process.exit(0);
+}
 if (!PUSH_GITHUB && !PUBLISH_NPM) {
   console.log("\n🏁 预演模式结束（未推送 GitHub、未发布 npm）。如需正式发布请追加 --push-github 和/或 --publish-npm。");
   process.exit(0);

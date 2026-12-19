@@ -1,5 +1,5 @@
 /**
- * 高保真压缩编排器（完全对齐原 DSH dsh-ledger-memory v1.7.0 压缩哲学）
+ * 高保真压缩编排器（适配有/无原生压缩事件的宿主）
  *
  * 核心铁律与机制：
  * 1. 先记台账，再压缩（D47 / D131 周期判据：flushedAt > lastCompactCycleAt + 收尾硬门 hardMaintenanceGate）
@@ -7,10 +7,11 @@
  * 3. D165 唯一出口：胶囊目录由 capsuleDirRel() 唯一生成，落盘与指针永不分叉
  * 4. 逐字胶囊落盘成品：写入 _ledger-log/YYYY-MM/weekN/capsules/YYYY-MM-DD-HHmmss-<sid>.md（带三处指纹）
  * 5. D160 / D182 被压段索引（shadowed.json）：存储侧永久只追加不删除，渲染侧有界且如实报告折叠段数
- * 6. 90% 压前保险预固化 + 100% 官方自动压缩捕获后的自适应窗口预算高保真重注
+ * 6. 按水位或原生 Hook 压前预固化 + 压缩捕获后的自适应窗口预算高保真重注
  */
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import {
   ensureDir,
   formatLocalTime,
@@ -94,7 +95,7 @@ export function markCycleEvent(conversationId, kind, atMs = Date.now()) {
   if (!conversationId) return null;
   if (kind === "flush") return saveCycleState(conversationId, { flushedAt: atMs });
   if (kind === "triage") return saveCycleState(conversationId, { triagedAt: atMs });
-  if (kind === "modify") return saveCycleState(conversationId, { fileModifiedAt: atMs });
+  if (kind === "modify") return saveCycleState(conversationId, { fileModifiedAt: atMs, flushedAt: 0, triagedAt: 0 });
   return loadCycleState(conversationId);
 }
 
@@ -118,10 +119,10 @@ export function evaluateCompactionGate(conversationId, settings, { nowMs = Date.
 
   const missing = [];
   const flushedThisCycle = cycle.flushedAt > cycle.lastCompactCycleAt && cycle.flushedAt >= cycle.fileModifiedAt;
-  const triagedThisCycle = cycle.triagedAt > cycle.lastCompactCycleAt;
+  const triagedThisCycle = cycle.triagedAt > cycle.lastCompactCycleAt && cycle.triagedAt >= cycle.fileModifiedAt;
 
   if (!flushedThisCycle) {
-    missing.push("ledger_write / ledger_log_write（本周期进展尚未落盘台账与 L1 小结）");
+    missing.push("ledger_write / ledger_log_write（本周期进展尚未落盘台账或 L1 小结）");
   }
   if (!triagedThisCycle) {
     missing.push("ledger_triage（本周期尚未执行留/落/丢分流）");
@@ -162,12 +163,13 @@ export function persistCapsuleArtifact(projectRoot, conversationId, {
   startSeq = 0,
   endSeq = 0,
   transcriptPath = null,
+  platform = null,
 } = {}) {
   const manifest = readManifest(projectRoot);
   if (!manifest) return { ok: false, skipped: "no_manifest" };
 
   const paths = resolveProjectPaths(projectRoot, manifest);
-  const settings = resolveEffectiveSettings(manifest);
+  const settings = resolveEffectiveSettings(manifest, null, platform);
   const dirRel = capsuleDirRel(manifest, now);
   if (!dirRel) return { ok: false, skipped: "no_log_dir" };
 
@@ -180,7 +182,8 @@ export function persistCapsuleArtifact(projectRoot, conversationId, {
   const timeStr = formatLocalTime(now, true);
   const stampFile = timeStr.replace(/[: ]/g, "-").replace(/-(\d{2})-(\d{2})-(\d{2})$/, "-$1$2$3");
   const shortSid = String(conversationId || "local").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 8) || "local";
-  const fileName = `${stampFile}-${shortSid}.md`;
+  // 原生 Before/AfterCompact 可能在同一秒内执行；同平台 sessionKey 前八位也可能完全相同。
+  const fileName = `${stampFile}-${shortSid}-${randomUUID()}.md`;
   const absPath = path.join(absDir, fileName);
   const capRelInMem = `${dirRel}/${fileName}`;
   const capRelFromProj = path.relative(paths.projectRoot, absPath).replace(/\\/g, "/");
@@ -200,8 +203,8 @@ export function persistCapsuleArtifact(projectRoot, conversationId, {
     "",
     `> **来源**：${formatSourceLabel(source)}`,
     `> **会话**：\`${conversationId}\``,
-    `> **覆盖区间**：seq ${startSeq}–${endSeq}`,
-    `> **这是什么**：压缩前那一瞬的逐字原件素材（用户原话 / 报错原文 / 变更文件 / 分流保留 / 磁盘真源入口）。本文件永不覆写、永不自动注入全文；需还原现场时直接读取原件。`,
+    `> **覆盖区间**：${transcriptPath && endSeq > 0 ? `seq ${startSeq}–${endSeq}` : "宿主未提供可定位区间"}`,
+    `> **这是什么**：限量采集的用户原话 / 报错原文 / 变更文件 / 分流保留 / 磁盘真源入口，不等于完整会话。`,
     "",
   ];
 
@@ -260,11 +263,11 @@ export function persistCapsuleArtifact(projectRoot, conversationId, {
   lines.push(`- 活跃台账：\`${paths.activePath}\``);
   if (paths.decisionsDir) lines.push(`- 关键决策卡：\`${paths.decisionsDir}\``);
   lines.push(`- 归档目录：\`${paths.archiveDir}\``);
-  lines.push(`- 活动日志（含 L4 全量用户消息）：\`${paths.logDir}\``);
+  lines.push(`- 活动日志（按平台与日志配置采集）：\`${paths.logDir}\``);
   lines.push(`- 历次逐字胶囊目录：\`${absDir}\``);
   if (handoff) lines.push(`- 最新交接单：\`${handoff.absPath}\``);
   const officialPath = transcriptPath || cap.transcriptPath || resolveTranscriptPath(conversationId);
-  if (officialPath) lines.push(`- 官方会话原件（最后底牌）：\`${officialPath}\``);
+  if (officialPath && fs.existsSync(officialPath)) lines.push(`- 宿主会话原件：\`${officialPath}\``);
   lines.push("");
 
   const body = lines.join("\n");
@@ -293,11 +296,12 @@ export function persistCapsuleArtifact(projectRoot, conversationId, {
 }
 
 function formatSourceLabel(source) {
+  const warning = /^auto:(\d+%)$/.exec(source);
+  if (warning) return `自动（${warning[1]} 警戒线预固化）`;
   const map = {
     manual: "手动（ledger_compact）",
     "manual:slash-compact": "手动（/compact 触发捕获）",
-    "auto:90%": "自动（90% 警戒线预固化）",
-    "auto:official-captured": "自动（捕获官方 100% 压缩）",
+    "auto:official-captured": "自动（捕获宿主压缩）",
     "auto:token-drop": "自动（Token 骤降捕获官方压缩）",
   };
   return map[source] || String(source || "unknown");
@@ -340,7 +344,7 @@ export function recordShadowedSegment({
 
   const lo = Math.min(Number(startSeq) || 0, Number(endSeq) || 0);
   const hi = Math.max(Number(startSeq) || 0, Number(endSeq) || 0);
-  const sumSeq = Number.isFinite(Number(summarySeq)) ? Number(summarySeq) : hi;
+  const sumSeq = summarySeq != null && Number.isFinite(Number(summarySeq)) ? Number(summarySeq) : hi;
 
   // 按 summarySeq 幂等去重
   const existing = list.find((x) => x.summarySeq === sumSeq && x.source === source);
@@ -380,7 +384,7 @@ export function renderShadowedIndex(conversationId, { transcriptPath = null, max
     const latest = list[list.length - 1];
     return (
       `> 🧭 **被压段路标（共 ${list.length} 段，最近：seq ${latest.start}–${latest.end}）**：` +
-      `逐字原文未丢失，按需用 \`ledger_recall({mode:"index", fromSeq:${latest.start}, toSeq:${latest.end}})\`` +
+      `轨迹可用时按需用 \`ledger_recall({mode:"index", fromSeq:${latest.start}, toSeq:${latest.end}})\`` +
       (latest.capRel ? ` 或读胶囊 \`${latest.capRel}\`` : "") +
       "。"
     );
@@ -388,7 +392,7 @@ export function renderShadowedIndex(conversationId, { transcriptPath = null, max
 
   const lines = [
     "### ★ 被压掉的历史：可以按需读回原文（不只是摘要）",
-    "下面每一段已被压缩换下，但**逐字原文（含推理过程）仍在会话日志与胶囊原件里**。遇细节拿不准时请主动回查，禁止凭印象猜测：",
+    "以下为捕获到的历史区间。轨迹保留情况由宿主决定；缺失时可读胶囊摘录。",
   ];
 
   for (const x of shown) {
@@ -415,7 +419,7 @@ export function renderShadowedIndex(conversationId, { transcriptPath = null, max
 }
 
 /**
- * 统一高保真压缩执行器（支持手动 ledger_compact、90% 预固化、官方 100% 压缩捕获）
+ * 统一高保真压缩执行器（支持手动 ledger_compact、水位预固化、原生压缩事件）
  */
 export function runHighFidelityCompaction({
   projectRoot,
@@ -425,10 +429,12 @@ export function runHighFidelityCompaction({
   note = "",
   force = false,
   previousTokens = 0,
+  tokensBefore = 0,
+  platform = null,
 } = {}) {
   const cid = conversationId || "default";
   const manifest = projectRoot ? readManifest(projectRoot) : null;
-  const settings = resolveEffectiveSettings(manifest);
+  const settings = resolveEffectiveSettings(manifest, null, platform);
   const now = new Date();
   const nowMs = now.getTime();
 
@@ -436,10 +442,11 @@ export function runHighFidelityCompaction({
   const isPostOfficial =
     source === "auto:official-captured" ||
     source === "auto:token-drop" ||
-    source === "manual:slash-compact";
+    source === "manual:slash-compact" || source.endsWith(":post-compact");
+  const preOnly = /^auto:\d+%$/.test(source) || source.endsWith(":pre-compact");
   const gate = evaluateCompactionGate(cid, settings, {
     nowMs,
-    force: force || isPostOfficial || source === "auto:90%",
+    force: force || isPostOfficial || preOnly,
   });
 
   if (!gate.allowed) {
@@ -453,7 +460,7 @@ export function runHighFidelityCompaction({
   }
 
   // 2. 若有手动备注，先写入胶囊素材
-  const resolvedTranscript = transcriptPath || resolveTranscriptPath(cid);
+  const resolvedTranscript = resolveTranscriptPath(cid, transcriptPath);
   const pressure = estimateTranscriptPressure(resolvedTranscript, settings.estimatedContextChars, {
     compactionLimitTokens: settings.compactionLimitTokens || null,
   });
@@ -468,21 +475,23 @@ export function runHighFidelityCompaction({
 
   // 3. 计算本周期覆盖的 seq 区间与换下 Token 估算
   const cycle = loadCycleState(cid);
-  const endSeq = Math.max(pressure.lastStepIdx || 0, cycle.lastShadowedEndSeq || 0);
-  const startSeq = Math.min(endSeq, Math.max(1, (cycle.lastShadowedEndSeq || 0) + 1));
+  const endSeq = isPostOfficial && pressure.lastCompactStepIndex > (cycle.lastShadowedEndSeq || 0)
+    ? pressure.lastCompactStepIndex : pressure.lastStepIdx || 0;
+  const startSeq = cycle.lastShadowedEndSeq > 0 ? cycle.lastShadowedEndSeq + 1 : 0;
   const nodes = Math.max(1, endSeq - startSeq + 1);
   const curTokens = pressure.mode === "tokens" ? (pressure.activeContextTokens || 0) : 0;
   const shadowedTokens = isPostOfficial
-    ? Math.max(0, (previousTokens || 0) - curTokens)
+    ? (curTokens > 0 ? Math.max(0, (previousTokens || cycle.tokensBefore || 0) - curTokens) : 0)
     : curTokens;
 
   // 4. 落盘 V3 规范逐字胶囊成品 Markdown
   let capsuleArtifact = { ok: false, skipped: "no_project" };
-  if (projectRoot && manifest) {
+  if (projectRoot && manifest && settings.highFidelityCompact !== false) {
     capsuleArtifact = persistCapsuleArtifact(projectRoot, cid, {
       source,
+      platform,
       now,
-      startSeq,
+      startSeq: Math.min(startSeq, endSeq),
       endSeq,
       transcriptPath: resolvedTranscript,
     });
@@ -490,12 +499,12 @@ export function runHighFidelityCompaction({
 
   // 5. 追加被压段索引（仅在官方压缩捕获或手动固化有新步数时记入 shadowed.json）
   let shadowedRecord = null;
-  if (isPostOfficial || source === "manual") {
+  if ((isPostOfficial || source === "manual") && pressure.available && endSeq > 0 && endSeq >= startSeq) {
     shadowedRecord = recordShadowedSegment({
       conversationId: cid,
       startSeq,
       endSeq,
-      summarySeq: pressure.lastCompactStepIndex || endSeq,
+      summarySeq: endSeq,
       nodes,
       shadowedTokens,
       source,
@@ -505,7 +514,7 @@ export function runHighFidelityCompaction({
   }
 
   // 6. 推进压缩周期状态（防错 ①：锚点取压后水位；并执行短期 keep 严格可逆衰减入 _stash/）
-  const nextCycleCount = source === "auto:90%" ? (cycle.cycleCount || 0) : (cycle.cycleCount || 0) + 1;
+  const nextCycleCount = (cycle.cycleCount || 0) + (preOnly ? 0 : 1);
   let decayResult = { archivedCount: 0 };
   if ((isPostOfficial || source === "manual") && projectRoot && manifest) {
     decayResult = decayExpiredTriageKeep(projectRoot, cid, {
@@ -514,11 +523,15 @@ export function runHighFidelityCompaction({
     });
   }
   const updatedCycle = saveCycleState(cid, {
-    ...(source === "auto:90%"
-      ? { lastPreSolidifyAt: nowMs }
+    ...(preOnly
+      ? { lastPreSolidifyAt: nowMs, tokensBefore: tokensBefore || curTokens,
+          preCapsule: capsuleArtifact.ok ? capsuleArtifact.capRelFromProj : null, preProject: projectRoot }
       : {
           lastCompactCycleAt: nowMs,
-          lastShadowedEndSeq: endSeq,
+          lastShadowedEndSeq: Math.max(endSeq, cycle.lastShadowedEndSeq || 0),
+          tokensBefore: 0,
+          preCapsule: null,
+          preProject: null,
           postCompactAnchorTokens: curTokens,
           cycleCount: nextCycleCount,
         }),
@@ -548,14 +561,15 @@ export function runHighFidelityCompaction({
     keepDecay: decayResult,
     pressure,
     capsuleArtifact,
+    preCapsule: isPostOfficial && cycle.preProject === projectRoot ? cycle.preCapsule : null,
     shadowedRecord,
     shadowedMarkdown,
     capsulePreview,
     compactFocusBrief,
-    nextAction: isPostOfficial
-      ? "已自动完成官方压缩后的胶囊落盘、被压段索引登记与高保真重注准备。"
-      : source === "auto:90%"
-        ? "90% 警戒线保险胶囊已提前落盘，等待官方 100% 自动压缩后自动高保真重注。"
-        : "周期硬门已通过，逐字胶囊成品与被压段索引均已落盘。当前可继续等待官方 100% 自动压缩，或按需执行 `/compact`（可附带 compactFocusBrief 保留重点）。",
+    nextAction: [
+      preOnly ? "压前保护，不推进压缩周期。" : isPostOfficial ? "已准备压后恢复。" : "已完成手动固化，可附带 compactFocusBrief 执行宿主压缩。",
+      capsuleArtifact.ok ? "胶囊已落盘。" : "未生成胶囊。",
+      shadowedRecord ? "已登记历史区间。" : "未新增历史区间。",
+    ].join(""),
   };
 }

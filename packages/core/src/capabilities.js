@@ -1,5 +1,5 @@
 /**
- * 能力清单自举与未启用能力 / V2→V3 / V3→V4 协议升级温和引导模块
+ * 能力清单与可选协议升级提示。协议支持上限不改变既有项目的写回格式。
  *
  * - 幂等落盘 ~/.ledger-memory/capabilities.json（绝不污染工作区）
  * - SessionStart 首轮检查未启用能力（goals / lessons / extensions）或旧代次协议（V2 / V3）
@@ -8,7 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { formatLocalTime, getPluginDataDir, readJsonSafe, writeJsonAtomic } from "./utils.js";
-import { CORE_VERSION, PROTOCOL_V4, protocolVersionOf } from "./protocol.js";
+import { CORE_VERSION, PROTOCOL_V4, PROTOCOL_V5, protocolVersionOf } from "./protocol.js";
 import { resolveProjectPaths } from "./project.js";
 
 export const PLUGIN_VERSION = CORE_VERSION;
@@ -25,6 +25,12 @@ export const CAPABILITY_ITEMS = [
   "audit-L0-split",
   "capsule-v3",
   "protocol-v4-neutral",
+  "protocol-v5",
+  "v5-state",
+  "v5-memory-map-2",
+  "v5-dynamic-recall",
+  "v5-output-cooling",
+  "post-compact-recovery",
   "recall-two-stage",
   "shadowed-index",
   "epilogue-hook",
@@ -49,22 +55,15 @@ export function writeCapabilityManifest({ toolCount = 23, settingCount = 0, plug
     schemaVersion: 2,
     plugin,
     version: PLUGIN_VERSION,
-    dshAlignedVersion: "1.7.0",
-    protocolVersion: PROTOCOL_V4,
-    supportedProtocols: [2, 3, 4],
+    dshAlignedVersion: "1.9.0",
+    protocolVersion: PROTOCOL_V5,
+    supportedProtocols: [2, 3, 4, PROTOCOL_V5],
     toolCount,
     settingCount,
     capabilities: CAPABILITY_ITEMS,
   };
   const existing = readJsonSafe(filePath, null);
-  if (
-    existing &&
-    existing.version === payload.version &&
-    existing.plugin === payload.plugin &&
-    existing.toolCount === payload.toolCount &&
-    existing.settingCount === payload.settingCount &&
-    JSON.stringify(existing.capabilities) === JSON.stringify(payload.capabilities)
-  ) {
+  if (existing && Object.keys(payload).every((k) => JSON.stringify(existing[k]) === JSON.stringify(payload[k]))) {
     return { ok: true, updated: false, path: filePath, manifest: existing };
   }
   const full = {
@@ -81,7 +80,7 @@ export function readCapabilityManifest() {
 }
 
 /**
- * 检查当前项目未启用的可选能力或旧版协议（V2 / V3），生成 SessionStart 首轮温和提示
+ * 检查当前项目未启用的可选能力或旧版协议，生成 SessionStart 首轮温和提示
  * 尊重清单中的 protocolDeclined / upgradeDeclined 永久静默字段
  */
 export function renderUnenabledCapabilitiesAndUpgrade(projectRoot, manifest) {
@@ -96,12 +95,16 @@ export function renderUnenabledCapabilitiesAndUpgrade(projectRoot, manifest) {
 
   if (!paths.isV3) {
     tips.push(
-      "当前项目为 V2 扁平布局；如需源码与记忆完全隔离，可向使用者确认后干跑 `ledger_migrate({op:\"v3\", dryRun:true})`。"
+      `当前项目为 V${protoVer} 扁平布局；如需源码与记忆完全隔离，可向使用者确认后干跑 \`ledger_migrate({op:"v3", dryRun:true})\`。`
     );
   } else if (protoVer < PROTOCOL_V4) {
     tips.push(
       "当前项目使用旧版 V3 协议（`.dsh-ledger.json` + `dsh-fp-*`）；如需升级为跨平台中立的 **V4 协议**（`.ledger-memory.json` + `ledger-fp-*`，记忆目录零搬家），可向使用者确认后干跑 `ledger_migrate({op:\"v4\", dryRun:true})`。"
     );
+  }
+
+  if (paths.isV3 && protoVer < PROTOCOL_V5) {
+    tips.push(`V${protoVer} 可继续原地使用，不自动迁移。仅经使用者确认升级后，再用 \`ledger_migrate({op:"v5"})\` 分批补齐 11 态抬头（无待补卡时直接升级）。`);
   }
 
   const unenabled = [];

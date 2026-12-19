@@ -93,7 +93,9 @@ function resolveLogTargetFile(logDir, fileKey, now, weekMode = "month") {
 }
 
 function formatDshLogLine(level, timeStr, record = {}, settings = {}) {
-  const shortSid = record.conversationId ? String(record.conversationId).slice(0, 8) : "";
+  const shortSid = String(record.conversationId || "").replace(/^(antigravity|codex|pi|opencode|dsh):/, "").slice(0, 8);
+  const platform = String(record.platform || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32);
+  const eventTag = (kind) => [kind, platform, shortSid].filter(Boolean).join(":");
   const briefMax = Number(settings?.logBriefChars) || 160;
   const userMax = Number(settings?.userMsgMaxChars) || 2000;
 
@@ -107,16 +109,16 @@ function formatDshLogLine(level, timeStr, record = {}, settings = {}) {
     return `- ${timeStr} (${kindTag}) ${parts.filter(Boolean).join(" ｜ ")}`;
   }
   if (level === "L4") {
-    const tag = shortSid ? `user:${shortSid}` : "user";
+    const tag = eventTag("user");
     return `- ${timeStr} (${tag}) ${flattenOneLine(record.userInput || record.text || "", userMax)}`;
   }
   if (level === "L2") {
     const op = record.op || "access";
-    const tag = shortSid ? `${op}:${shortSid}` : op;
+    const tag = eventTag(op);
     return `- ${timeStr} (${tag}) ${flattenOneLine(`${record.file || ""} [${record.tool || ""}]`, briefMax)}`;
   }
   if (level === "L3") {
-    const tag = shortSid ? `tool:${shortSid}` : "tool";
+    const tag = eventTag("tool");
     const errPart = record.error ? ` [ERR: ${record.error}]` : "";
     return `- ${timeStr} (${tag}) ${flattenOneLine(`${record.tool || ""}${errPart}`, briefMax)}`;
   }
@@ -136,8 +138,9 @@ function parseDshLogLine(level, rawLine, sourceFile = "") {
   const kind = (m[2] || "").trim();
   const text = (m[3] || "").trim();
   const ts = Date.parse(time.replace(" ", "T")) || 0;
-  const sidMatch = kind.match(/:([A-Za-z0-9_-]{4,})$/);
+  const sidMatch = kind.match(/:([A-Za-z0-9_-]+)$/);
   const conversationId = sidMatch ? sidMatch[1] : undefined;
+  const platform = kind.match(/:(antigravity|codex|pi|opencode|dsh):[^:]+$/)?.[1];
 
   let summary = text;
   let nextStep = "";
@@ -149,7 +152,7 @@ function parseDshLogLine(level, rawLine, sourceFile = "") {
     }
   }
   const subKind = sourceFile.toLowerCase().includes("ledger-changes") ? "audit" : level === "L0" ? "milestone" : undefined;
-  return { ts, time, level, subKind, kind, conversationId, text, summary, nextStep, raw: rawLine };
+  return { ts, time, level, subKind, kind, conversationId, platform, text, summary, nextStep, raw: rawLine };
 }
 
 /** 判定 L0 动作应归入 L0-ledger-changes.md（台账/卡片/原则写入审计）还是 L0-milestones.md */
@@ -175,7 +178,7 @@ export function appendActivityLog(projectRoot, level, record = {}) {
     if (!LOG_LEVELS.includes(level)) return { ok: false, skipped: "invalid_level" };
     const manifest = readManifest(projectRoot);
     if (!manifest) return { ok: false, skipped: "no_manifest" };
-    const settings = resolveEffectiveSettings(manifest);
+    const settings = resolveEffectiveSettings(manifest, null, record.platform);
     if (!settings.logLevels?.[level]) return { ok: true, skipped: "level_disabled" };
 
     const paths = resolveProjectPaths(projectRoot, manifest);
@@ -268,7 +271,8 @@ export function queryActivityLogs(
   const files = collectLogFilesRecursive(paths.logDir, targetLevels, filePrefixFilter);
   const items = [];
   const q = String(query || "").trim().toLowerCase();
-  const shortCid = conversationId ? String(conversationId).slice(0, 8) : null;
+  const platform = String(conversationId || "").match(/^(antigravity|codex|pi|opencode|dsh):/)?.[1];
+  const shortCid = conversationId ? String(conversationId).slice(platform ? platform.length + 1 : 0).slice(0, 8) : null;
   const defaultLimit = Number(settings.logDefaultLimit) || 30;
   const pageSize = Math.max(1, Math.min(200, Number(limit) || defaultLimit));
   const offset = Math.max(0, Number(cursor) || 0);
@@ -289,6 +293,7 @@ export function queryActivityLogs(
         obj = parseDshLogLine(file.level, line, file.name);
       }
       if (!obj) continue;
+      if (platform && obj.platform && platform !== obj.platform) continue;
       if (conversationId && obj.conversationId) {
         if (obj.conversationId !== conversationId && obj.conversationId !== shortCid) continue;
       }
@@ -543,21 +548,23 @@ function isPrecededByManualCompact(parsedEvents, idx) {
   return false;
 }
 
-/** 解析当前会话或最近活跃会话的 Antigravity transcript.jsonl 路径 */
+/** 只解析当前会话。传入会话/路径失效时严禁借用另一会话的最近轨迹。 */
 export function resolveTranscriptPath(conversationId = null, explicitPath = null) {
-  if (explicitPath && fs.existsSync(explicitPath)) return explicitPath;
+  if (explicitPath) return fs.existsSync(explicitPath) ? explicitPath : null;
 
   if (conversationId) {
     const cap = loadCapsule(conversationId);
     if (cap?.transcriptPath && fs.existsSync(cap.transcriptPath)) {
       return cap.transcriptPath;
     }
+    const rawId = String(conversationId).replace(/^antigravity:/, "");
+    if (!/^[a-z0-9_-]+$/i.test(rawId) || process.env.LEDGER_MEMORY_ISOLATE_LEGACY === "1") return null;
     const candidate = path.join(
       os.homedir(),
       ".gemini",
       "antigravity",
       "brain",
-      String(conversationId),
+      rawId,
       ".system_generated",
       "logs",
       "transcript.jsonl"
@@ -565,25 +572,7 @@ export function resolveTranscriptPath(conversationId = null, explicitPath = null
     if (fs.existsSync(candidate)) return candidate;
   }
 
-  const brainDir = path.join(os.homedir(), ".gemini", "antigravity", "brain");
-  if (!fs.existsSync(brainDir)) return null;
-  try {
-    let bestPath = null;
-    let bestMtime = 0;
-    for (const ent of fs.readdirSync(brainDir, { withFileTypes: true })) {
-      if (!ent.isDirectory()) continue;
-      const p = path.join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
-      if (!fs.existsSync(p)) continue;
-      const mtime = fs.statSync(p).mtimeMs;
-      if (mtime > bestMtime) {
-        bestMtime = mtime;
-        bestPath = p;
-      }
-    }
-    return bestPath;
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 /**
@@ -593,6 +582,9 @@ export function resolveTranscriptPath(conversationId = null, explicitPath = null
  * 3. 未触发过自动压缩时，退回 1M 模型窗口与实测最高未压缩值之大者。
  */
 export function detectActualCompactionLimit({ modelWindowTokens = 1000000 } = {}) {
+  if (process.env.LEDGER_MEMORY_ISOLATE_LEGACY === "1") {
+    return { limitTokens: modelWindowTokens, source: "model-window-default", maxObservedTokens: 0 };
+  }
   const brainDir = path.join(os.homedir(), ".gemini", "antigravity", "brain");
   let binaryMtime = 0;
   let binarySize = 0;
@@ -750,17 +742,18 @@ export function estimateTranscriptPressure(
     let lastTurnStepIndex = null;
     let cumulativeInputTokens = 0;
     let cumulativeOutputTokens = 0;
+    let hasOutputUsage = false;
     let cumulativeCacheReadTokens = 0;
     let hasTokenMetrics = false;
 
     for (let i = 0; i < parsed.length; i++) {
       const obj = parsed[i];
-      if (Number.isFinite(obj.step_index)) lastStepIdx = Math.max(lastStepIdx, obj.step_index);
+      if (!obj || typeof obj !== "object") continue;
+      lastStepIdx = Math.max(lastStepIdx, Number.isFinite(obj.step_index) ? obj.step_index : i);
       const typeStr = String(obj.type || "").toLowerCase();
-      const isCp =
-        typeStr.includes("compact") ||
-        typeStr === "checkpoint" ||
-        (obj.source === "SYSTEM" && String(obj.content || "").includes("Conversation compacted"));
+      const isCp = !String(obj.content || "").startsWith("# Browser Session Checkpoint") && (
+        /^(?:compact|compacted|compaction|checkpoint|context_compacted)$/.test(typeStr) ||
+        (obj.source === "SYSTEM" && String(obj.content || "").includes("Conversation compacted")));
       if (isCp) {
         compactDetected = true;
         compactCount += 1;
@@ -777,7 +770,9 @@ export function estimateTranscriptPressure(
 
       const inTok = Number(obj.input_tokens);
       const cacheTok = Number(obj.cache_read_tokens);
-      const outTok = Number(obj.output_tokens);
+      // AGY 顶层单步值；不把输入、缓存、缺失字段或可强制转换的字符串当作净产出。
+      const outTok = Number.isSafeInteger(obj.output_tokens) && obj.output_tokens >= 0 ? obj.output_tokens : NaN;
+      if (Number.isFinite(outTok)) hasOutputUsage = true;
       if (Number.isFinite(inTok) || Number.isFinite(cacheTok) || Number.isFinite(outTok)) {
         hasTokenMetrics = true;
         const validIn = Number.isFinite(inTok) ? inTok : 0;
@@ -832,7 +827,7 @@ export function estimateTranscriptPressure(
         modelWindowTokens: win,
         modelWindowPercent: Number(((activeContextTokens / win) * 100).toFixed(1)),
         cumulativeInputTokens,
-        cumulativeOutputTokens,
+        cumulativeOutputTokens: hasOutputUsage ? cumulativeOutputTokens : null,
         cumulativeCacheReadTokens,
         ratio: Number(ratio.toFixed(4)),
         percent: Math.round(ratio * 100),
@@ -849,6 +844,7 @@ export function estimateTranscriptPressure(
     return {
       available: true,
       mode: "chars",
+      cumulativeOutputTokens: hasOutputUsage ? cumulativeOutputTokens : null,
       transcriptPath,
       model: lastModel,
       totalChars,

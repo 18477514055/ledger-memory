@@ -49,7 +49,7 @@ export const ECOSYSTEM_PRODUCTS = [
     updateChannel: "npm",
     npmPackage: "dsh-ledger-memory",
     githubUrl: "https://github.com/18477514055/dsh-ledger-memory",
-    description: "原生挂载 DSH 6 类同步事件、多层高保真压缩、/ledger 12 子命令、交互卡片与原生看板，已支持 V4 中立协议与 Daemon 协同。",
+    description: "DSH 原生高保真压缩、/ledger 12 子命令、交互卡片与原生看板，支持 V5 动态唤醒、状态锚点和选块归档。",
   },
   {
     id: "agy-ledger-memory",
@@ -59,7 +59,7 @@ export const ECOSYSTEM_PRODUCTS = [
     updateChannel: "npm",
     npmPackage: "agy-ledger-memory",
     githubUrl: "https://github.com/18477514055/agy-ledger-memory",
-    description: "提供 23 工具 + 17 工作台工具、5 大生命周期钩子、压后焦点保护与外部高保真压缩器。",
+    description: "提供 23 个台账工具和独立工作台，5 个生命周期钩子支持动态唤醒、压前预固化与压后焦点恢复。",
   },
   {
     id: "codex-ledger-memory",
@@ -69,7 +69,7 @@ export const ECOSYSTEM_PRODUCTS = [
     updateChannel: "npm",
     npmPackage: "codex-ledger-memory",
     githubUrl: "https://github.com/18477514055/codex-ledger-memory",
-    description: "通过 config.toml 接入本地 MCP 桥接器（23 标准模型工具）与 hooks.json 拦截 PRINCIPLES.md、采集活动日志并编排压缩前后重注。",
+    description: "本地 MCP 桥接器提供 23 个工具；通过受信任的 hooks.json 事件拦截原则误改、采集活动日志并在压后下个可注入事件恢复。",
   },
   {
     id: "pi-ledger-memory",
@@ -79,7 +79,7 @@ export const ECOSYSTEM_PRODUCTS = [
     updateChannel: "npm",
     npmPackage: "pi-ledger-memory",
     githubUrl: "https://github.com/18477514055/pi-ledger-memory",
-    description: "原生注册台账核心工具与 /ledger 命令，通过 tool_call 阻断误改原则、挂载会话周期钩子并与记忆枢纽同步状态。",
+    description: "原生注册 23 个台账工具与 /ledger 命令，通过扩展事件完成上下文注入、压后恢复、原则保护和收尾提醒。",
   },
 ];
 

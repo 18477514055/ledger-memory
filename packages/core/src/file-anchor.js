@@ -15,6 +15,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { readTextSafe } from "./utils.js";
 import { readManifest, resolveProjectPaths } from "./project.js";
+import { readLocalCard } from "./v5-io.js";
+import { parseV5Header, v5StatusSpecOf } from "./v5-protocol.js";
 
 export const FILE_ANCHOR_WEIGHTS = {
   firsthand: 3.0,
@@ -166,7 +168,11 @@ export function scanMemorySurface(projectRoot) {
         try {
           const stat = fs.statSync(full);
           if (stat.size > 2 * 1024 * 1024) continue; // 跳过超大文件防阻塞
-          const text = readTextSafe(full) || "";
+          const isCard = area === "decisions" || area === "lessons" || area === "goals";
+          const text = isCard ? readLocalCard(full, { manifest }, area) : readTextSafe(full);
+          if (text == null) continue;
+          const v5 = isCard ? parseV5Header(text) : null;
+          if (v5 && !v5StatusSpecOf(v5.status).inRegularMap) continue;
           const relPath = path.relative(paths.projectRoot, full).replace(/\\/g, "/");
           files.push({
             area,
@@ -176,6 +182,7 @@ export function scanMemorySurface(projectRoot) {
             bytes: stat.size,
             mtimeMs: stat.mtimeMs,
             text,
+            ...(v5?.isV5 ? { v5 } : {}),
           });
           areaCount.set(area, (areaCount.get(area) || 0) + 1);
         } catch {
@@ -248,13 +255,16 @@ export function anchorFiles(projectRoot, { focusFiles = [], limit = 12, items: p
     const lowText = f.text.slice(0, 4000).toLowerCase();
     const focusHit = focusNames.some((n) => lowPath.includes(n) || lowText.includes(n));
     if (focusHit) score = Math.min(1, score + 0.15);
+    if (f.v5) score *= v5StatusSpecOf(f.v5.status).weightMultiplier;
 
-    const firstHeading = (f.text.match(/^#{1,2}\s+(.+)$/m)?.[1] || f.name).trim().slice(0, 60);
+    const firstHeading = (f.text.match(/^#{1,2}\s+(.+)$/m)?.[1] || f.name)
+      .replace(/\s*<!--(?:ledger|dsh)-id:[^>]+-->/g, "").trim().slice(0, 60);
     return {
       area: f.area,
       relPath: f.relPath,
       name: f.name,
       title: firstHeading,
+      ...(f.v5 ? { v5Status: f.v5.status, statusLabel: f.v5.statusLabel } : {}),
       bytes: f.bytes,
       score: Number((score * 100).toFixed(1)),
       focusHit,
@@ -290,6 +300,7 @@ export function renderSurfaceMap(projectRoot, { focusFiles = [], limit = 8 } = {
   for (let i = 0; i < anchored.length; i++) {
     const a = anchored[i];
     const tags = [];
+    if (a.statusLabel) tags.push((a.v5Status === "unverified" ? "⚠️" : "") + a.statusLabel);
     if (a.dims.firsthand === 1) tags.push("一手");
     if (a.dims.generation) tags.push(`D${a.dims.generation}`);
     if (a.dims.star > 0) tags.push("★".repeat(a.dims.star));

@@ -1,12 +1,12 @@
 /**
  * 上下文注入引擎（SessionStart / PreInvocation / Stop 共享状态与渲染）
  *
- * v2.0.0 全面对齐能力：
+ * V5 共有注入能力：
  * 1. 开局即推：活跃台账 + 记忆面地图 + 六维文件锚定地图（fileAnchor） + 目标树 + 交接单 + 最近的工作 + 被压段路标 + G6 能力引导
  * 2. 防 Prompt 缓存破坏：PreInvocation 常态零注入；仅在台账变更 / 有回执 / 有欠账 / 达水位档位 / 检测到压缩时增量注入
  * 3. G2 完整 0–100 区块绝对分数模型（weightMustInject / weightPrincipleScore / weightDoneCap / blockHistoryMax / maxReadChars）
  *    开启 blockInjection 后输出达标正文 + 带分数与原因的折叠 TOC 目录
- * 4. 顺应官方 100% 压缩：90% 警戒线保险预固化 + 压后自适应窗口预算高保真重注 + D208 设置快照
+ * 4. 配置警戒线保险预固化 + 压后自适应窗口预算高保真重注 + D208 设置快照
  */
 import path from "node:path";
 import {
@@ -15,6 +15,8 @@ import {
   formatTimeAgo,
   getPluginDataDir,
   readJsonSafe,
+  shaHex,
+  withFileLock,
   writeJsonAtomic,
 } from "./utils.js";
 import { isFingerprintLine, stripFingerprints } from "./fingerprint.js";
@@ -27,7 +29,6 @@ import {
 import { getSettingsBroadcast, normalizePressureTiers, resolveEffectiveSettings } from "./settings.js";
 import {
   getLatestHandoff,
-  getTriageKeep,
   getTriageKeepDetailed,
   readCoreDocument,
 } from "./ledger.js";
@@ -49,6 +50,10 @@ import {
 } from "./compactor.js";
 import { renderSurfaceMap } from "./file-anchor.js";
 import { renderUnenabledCapabilitiesAndUpgrade } from "./capabilities.js";
+import { v5Context } from "./v5-bridge.js";
+import { readV5HotSessions, renderV5StateInjectionBlock } from "./v5-state.js";
+import { renderV5MemoryMap2, runV5DynamicRecall } from "./v5-recall.js";
+import { extractV5ActiveBlocks, recordV5WorkOutput, touchV5BlockUsage, v5TaskRelevanceOf } from "./v5-cooling.js";
 import {
   TAIL_BUDGET_RATIO,
   detectStaleLedgerBanners,
@@ -108,11 +113,14 @@ export function markFileModified(conversationId, filePath) {
   if (!conversationId) return;
   const st = loadSessionState(conversationId);
   st.fileModifiedAt = Date.now();
+  st.owedReminderAt = null;
   if (filePath && !st.touchedFilesThisTurn.includes(filePath)) {
     st.touchedFilesThisTurn.push(filePath);
     if (st.touchedFilesThisTurn.length > 50) st.touchedFilesThisTurn = st.touchedFilesThisTurn.slice(-50);
   }
   st.turnOwed = true;
+  st.needsLedgerWrite = true;
+  st.needsTriage = true;
   saveSessionState(conversationId, st);
   markCycleEvent(conversationId, "modify", st.fileModifiedAt);
 }
@@ -124,14 +132,21 @@ export function markLedgerProgress(conversationId, { kind = "write", receipt = n
   const now = Date.now();
   if (kind === "write") {
     st.ledgerWrittenAt = now;
+    st.needsLedgerWrite = false;
+  }
+  if (kind === "write" || kind === "log") {
+    // L1 仅满足压缩周期的 flush，不能替代活动台账的收尾义务。
     markCycleEvent(conversationId, "flush", now);
   }
   if (kind === "triage") {
     st.triageDoneAt = now;
+    st.needsTriage = false;
     markCycleEvent(conversationId, "triage", now);
   }
-  if (st.ledgerWrittenAt >= st.fileModifiedAt) {
-    st.turnOwed = false;
+  if (kind === "write" || kind === "triage") {
+    // 旧状态没有分项标志，沿用“写后清账”。新修改同时作废之前的写入与分流。
+    st.turnOwed = Boolean((st.needsLedgerWrite ?? st.ledgerWrittenAt < st.fileModifiedAt) || st.needsTriage);
+    st.owedReminderAt = null;
   }
   if (receipt) {
     st.pendingReceipts.push(`${formatLocalTime(now, true)} ${receipt}`);
@@ -361,6 +376,107 @@ export function shouldUseTailFocus(settings, platform = null) {
   return true;
 }
 
+// 独立故障域：单个可选视图损坏或只读，不影响主台账与其他视图。
+function optional(render, fallback = "") {
+  try { return render(); } catch { return fallback; }
+}
+
+function clip(text, budget) {
+  if (!text || budget <= 0) return "";
+  if (text.length <= budget) return text;
+  return text.slice(0, budget - 1).replace(/[\uD800-\uDBFF]$/, "") + "…";
+}
+
+// 每段先保底，再按顺序让出空余；不允许一份长交接单或长台账挤掉其他恢复入口。
+function packSections(parts, budget) {
+  const entries = parts.filter(([text]) => text);
+  const available = Math.max(0, budget - Math.max(0, entries.length - 1) * 2);
+  const weight = entries.reduce((sum, [, w]) => sum + w, 0);
+  const sizes = entries.map(([text, w]) => Math.min(text.length, Math.floor(available * w / weight)));
+  let left = available - sizes.reduce((sum, n) => sum + n, 0);
+  return entries.map(([text], i) => {
+    const extra = Math.min(left, text.length - sizes[i]);
+    left -= extra;
+    return clip(text, sizes[i] + extra);
+  }).filter(Boolean).join("\n\n");
+}
+
+function renderMemoryViews(projectRoot, conversationId, status, settings, ctx) {
+  const { memBase, info } = ctx || {};
+  const map = ctx && settings.injectMemoryMap !== false
+    ? optional(() => renderV5MemoryMap2(memBase, info, { limit: 6 }).trim()) : "";
+  const goals = settings.injectGoalsSummary !== false && status.counts.goals > 0
+    ? optional(() => `### 目标树摘要\n${renderGoalTree(projectRoot).markdown}`) : "";
+  const directory = settings.injectMemoryMap !== false
+    ? optional(() => renderMemoryMap(projectRoot, status, settings)) : "";
+  return {
+    state: renderState(projectRoot, conversationId, ctx),
+    map: clip(map, 1400), goals: clip(goals, 1200), directory: clip(directory, 900),
+  };
+}
+
+function renderState(projectRoot, sid, ctx) {
+  if (!ctx) return "";
+  return optional(() => withFileLock(`v5-${shaHex(projectRoot)}`, () => {
+    let text = renderV5StateInjectionBlock(projectRoot, ctx.memBase, ctx.info, sid)
+      .trim().replace(/自动刷新于 [^）]+）/, "自动汇总）");
+    if (ctx.info.manifest.protocolDeclined || ctx.info.manifest.upgradeDeclined) {
+      text = text.replace(/（待补 V5 抬头[^\n]*?`）/, "");
+    }
+    return text;
+  }));
+}
+
+function sessionMemory(st, projectRoot, ctx) {
+  // 会话跨目录锁定时，不复用另一项目的卡号、正文指纹和提醒。
+  if (st.memoryProject && st.memoryProject !== projectRoot) {
+    st.lastInjectedHash = st.lastRevision = null;
+    st.touchedFilesThisTurn = [];
+    st.recentReadFiles = [];
+    st.needsLedgerWrite = st.needsTriage = false;
+    st.pendingReceipts = [];
+    st.turnOwed = false;
+    st.v5Pushed = [];
+    st.v5Signal = null;
+    st.v5HotHash = null;
+  }
+  st.memoryProject = projectRoot;
+  return ctx ? optional(() => fnv1a(JSON.stringify(readV5HotSessions(ctx.memBase))), null) : null;
+}
+
+function updateWorkMeter(ctx, st, pressure, platform) {
+  // AGY 是 append-only 累计量；Pi / Codex 从原生事件计，不得再记一遍。
+  const total = pressure.cumulativeOutputTokens;
+  if (!ctx || platform !== "antigravity" || !Number.isSafeInteger(total) || total <= 0) return;
+  const delta = total - (st.v5TranscriptOutput || 0);
+  if (delta > 0) withFileLock(`v5-${shaHex(ctx.info.projectRoot)}`, () => {
+    if (recordV5WorkOutput(ctx.memBase, delta)?.ok !== false) st.v5TranscriptOutput = total;
+  });
+}
+
+function dynamicTail(ctx, st, userMessage, activeContent, revision) {
+  if (!ctx) return "";
+  const userText = typeof userMessage === "string" ? userMessage.trim().slice(0, 1200) : "";
+  const cap = loadCapsule(st.conversationId);
+  const recentFiles = [...new Set([...(st.recentReadFiles || []), ...st.touchedFilesThisTurn.slice().reverse(), ...cap.changedFiles.slice().reverse()])].slice(0, 10);
+  const recentErrors = cap.errors.slice(-2).reverse().map((e) => String(e.text || "").slice(0, 300));
+  if (!userText && !recentFiles.length && !recentErrors.length) return "";
+  const sig = fnv1a(JSON.stringify([userText, recentFiles, recentErrors, revision]));
+  if (sig === st.v5Signal) return ""; // Hook 重放不翻页，不再扫库或重复累计阅读次数。
+  if (userText) optional(() => {
+    const headings = extractV5ActiveBlocks(activeContent)
+      .filter((b) => !b.isChangeRegister && v5TaskRelevanceOf(b.text, userText) >= 0.25)
+      .map((b) => b.heading);
+    if (headings.length) withFileLock(`v5-${shaHex(ctx.info.projectRoot)}`, () => touchV5BlockUsage(ctx.memBase, headings, "hit"));
+  });
+  const alreadyPushed = new Set(st.v5Pushed || []);
+  const result = runV5DynamicRecall(ctx.memBase, ctx.info, { userText, recentFiles, recentErrors, alreadyPushed });
+  st.v5Signal = sig;
+  if (!result) return "";
+  st.v5Pushed = [...alreadyPushed, ...result.pushedKeys].slice(-1800);
+  return clip(result.text.trim(), 1200);
+}
+
 /**
  * 统一压缩后 / 外部接力高保真上下文组装器（支持按平台开关 tail-focus，严格可逆）
  * 供 buildPreInvocationInjection(justCompacted) 与 external-compactor.js 共用，绝不重复造轮子。
@@ -382,7 +498,7 @@ export function assemblePostCompactionContext({
   extraZoneBSection = "",
   nowMs = Date.now(),
 } = {}) {
-  const totalBudget = Math.max(2500, Number(budgetChars) || 14000);
+  const totalBudget = Math.max(1, Math.floor(Number(budgetChars) || 14000));
   const useTailFocus = shouldUseTailFocus(settings, platform);
   const tailReserveBudget = useTailFocus ? Math.floor(totalBudget * TAIL_BUDGET_RATIO) : Math.floor(totalBudget * 0.25);
 
@@ -399,18 +515,10 @@ export function assemblePostCompactionContext({
   const header = headerText || `【项目台账 · 压缩后高保真重注（rev ${revision} · 预算上限 ${totalBudget} 字符）】`;
   const fourQ = useTailFocus ? renderPostCompactionFourQuestions({ isSessionStart: false }) : "";
   const keepText = renderDualKeepSection(conversationId, nowMs);
-  const fixedMetaChars = header.length + fourQ.length + keepText.length + (extraZoneASection ? extraZoneASection.length : 0) + 40;
-  const tailFocusBudget = Math.max(1200, tailReserveBudget - fixedMetaChars);
-  const tailFocusText = useTailFocus ? renderTailFocusSection(tailFocus, { maxChars: tailFocusBudget }) : "";
-
-  const zoneAParts = [header, fourQ, extraZoneASection, tailFocusText, keepText].filter(Boolean);
-  let zoneAText = zoneAParts.join("\n\n");
-  if (useTailFocus && zoneAText.length > tailReserveBudget && tailFocusText.length > 900) {
-    const shrunkFocus = renderTailFocusSection(tailFocus, {
-      maxChars: Math.max(700, tailReserveBudget - fixedMetaChars),
-    });
-    zoneAText = [header, fourQ, extraZoneASection, shrunkFocus, keepText].filter(Boolean).join("\n\n");
-  }
+  const tailFocusText = useTailFocus ? renderTailFocusSection(tailFocus, { maxChars: Math.max(200, tailReserveBudget) }) : "";
+  const zoneAText = packSections([
+    [header, 12], [extraZoneASection, 12], [tailFocusText, 38], [keepText, 24], [fourQ, 14],
+  ], tailReserveBudget);
 
   // Footer（D208 设置快照永久置底保留，不随 Zone B 裁剪丢失）
   const footerText = settings?.injectSettingsSnapshot
@@ -429,56 +537,21 @@ export function assemblePostCompactionContext({
     ? renderRecentWorkSection(projectRoot, settings.recentWorkMaxItems)
     : "";
 
-  const reserveForFooter = footerText ? footerText.length + 4 : 0;
-  let remaining = Math.max(400, totalBudget - zoneAText.length - reserveForFooter);
-  const zoneBParts = [];
-
-  const pushBounded = (part) => {
-    if (!part) return;
-    if (part.length <= remaining) {
-      zoneBParts.push(part);
-      remaining -= part.length + 2;
-    } else if (remaining > 200) {
-      zoneBParts.push(part.slice(0, remaining - 32) + "\n…（余部见对应原文）");
-      remaining = 0;
-    }
-  };
-
-  pushBounded(staleAlertSection);
-  pushBounded(recentWork);
-  pushBounded(shadowedText);
-  if (extraZoneBSection) pushBounded(extraZoneBSection);
-
-  // 为高保真胶囊提前留出至少 30% 的剩余 Zone B 空间，防止 LEDGER 占满把胶囊挤没
-  const capsuleMinHold = settings?.highFidelityCompact ? Math.min(1800, Math.floor(remaining * 0.35)) : 0;
-  const activeBudget = Math.max(600, remaining - capsuleMinHold);
-  if (activeContent && remaining > 300) {
-    const activeRendered = renderActiveForInjection(activeContent, settings, touchedFiles, {
-      projectRoot,
-      foldDoneOnCompaction: true,
-      maxCharsOverride: activeBudget,
-    });
-    pushBounded(activeRendered.body);
-  }
-
-  if (settings?.highFidelityCompact && remaining > 250) {
-    const capsuleText = renderCapsuleText(
-      conversationId,
-      { ...settings, capsuleMaxChars: Math.min(settings.capsuleMaxChars || 4000, remaining) },
-      { nowMs, cycleCutoffMs: cycle.lastCompactCycleAt || 0 }
-    );
-    pushBounded(capsuleText);
-  }
-
-  let merged = [zoneAText, ...zoneBParts, footerText].filter(Boolean).join("\n\n");
-  if (merged.length > totalBudget) {
-    const maxNoFooter = Math.max(600, totalBudget - reserveForFooter - 60);
-    const bodyWithoutFooter = [zoneAText, ...zoneBParts].filter(Boolean).join("\n\n");
-    const clippedBody =
-      bodyWithoutFooter.slice(0, maxNoFooter) +
-      "\n\n> …（已按当前窗口预算硬顶截断；末尾 16% 黄金焦点已保底保留，完整细节请用 `ledger_read` 或 `ledger_recall`）";
-    merged = [clippedBody, footerText].filter(Boolean).join("\n\n");
-  }
+  const remaining = totalBudget - zoneAText.length - footerText.length - 4;
+  const ctx = optional(() => v5Context(projectRoot), null);
+  const views = optional(() => renderMemoryViews(projectRoot, conversationId, getProjectStatus(projectRoot), settings, ctx), {});
+  const active = activeContent && renderActiveForInjection(activeContent, settings, touchedFiles, {
+    projectRoot, foldDoneOnCompaction: true, maxCharsOverride: Math.max(1, remaining),
+  }).body;
+  const capsule = settings?.highFidelityCompact && optional(() => renderCapsuleText(
+    conversationId, settings, { nowMs, cycleCutoffMs: cycle.lastCompactCycleAt || 0 }
+  ));
+  const zoneBText = packSections([
+    [staleAlertSection, 5], [views.state, 20], [active, 24], [capsule, 15],
+    [views.map, 13], [views.goals, 8], [shadowedText, 8], [recentWork, 6],
+    [views.directory, 5], [extraZoneBSection, 6],
+  ], remaining);
+  const merged = clip([zoneAText, zoneBText, footerText].filter(Boolean).join("\n\n"), totalBudget);
 
   return {
     text: merged,
@@ -491,8 +564,8 @@ export function assemblePostCompactionContext({
 
 /** 渲染记忆面地图与阅读顺序（主动推送，治“查到一份就停手”） */
 function renderMemoryMap(projectRoot, status, settings) {
-  const exts = settings.enableExtensions && settings.injectExtensionSummary
-    ? listExtensions(projectRoot).filter((e) => e.injectSummary || e.inject)
+  const exts = settings.enableExtensions !== false
+    ? optional(() => listExtensions(projectRoot), [])
     : [];
 
   const lines = [
@@ -502,7 +575,7 @@ function renderMemoryMap(projectRoot, status, settings) {
     `- **检索入口**：先 \`ledger_search\` 搜全记忆面，再 \`ledger_read\` 读原文；回查被压掉的逐字历史用 \`ledger_recall\`（先 \`mode:"index"\` 再 \`mode:"events"\`）。`,
   ];
   if (exts.length > 0) {
-    lines.push(`- **已挂载扩展记忆**：${exts.map((e) => `\`${e.id}\`(${e.mode})`).join(" · ")}`);
+    lines.push(`- **已挂载扩展记忆**（\`ledger_extension\` 读取）：${exts.slice(0, 10).map((e) => `\`${e.id}\`(${e.mode}) ${clip(e.description, 60)}`).join(" · ")}`);
   }
   return lines.join("\n");
 }
@@ -510,8 +583,8 @@ function renderMemoryMap(projectRoot, status, settings) {
 /**
  * 构建 SessionStart 注入文本（新会话开局即推）
  */
-export function buildSessionStartInjection({ conversationId, cwd, workspacePaths = [] }) {
-  const resolved = resolveProjectRoot({ cwd: cwd || workspacePaths[0], conversationId });
+export function buildSessionStartInjection({ conversationId, cwd, workspacePaths = [], platform = null }) {
+  const resolved = resolveProjectRoot({ cwd: cwd || workspacePaths[0], conversationId, platform });
   const manifest = readManifest(resolved.projectRoot);
 
   if (!manifest) {
@@ -527,29 +600,26 @@ export function buildSessionStartInjection({ conversationId, cwd, workspacePaths
     return [
       "【项目台账 · 尚未初始化】",
       `当前目录 \`${resolved.projectRoot}\` 尚未建立项目台账。`,
-      "若使用者准备在此长期推进项目，请先向使用者确认是否调用 `ledger_init` 建立 V3 台账（插件不会擅自创建）；若仅为一次性排查，可用 `ledger_note`。",
+      "若使用者准备在此长期推进项目，请先向使用者确认是否调用 `ledger_init` 建立台账（插件不会擅自创建）；若仅为一次性排查，可用 `ledger_note`。",
     ].join("\n");
   }
 
-  const status = getProjectStatus(resolved.projectRoot, conversationId);
-  const settings = resolveEffectiveSettings(manifest);
+  const status = getProjectStatus(resolved.projectRoot);
+  const settings = resolveEffectiveSettings(manifest, null, platform);
   const activeDoc = readCoreDocument(resolved.projectRoot, "active");
+  const ctx = optional(() => v5Context(resolved.projectRoot), null);
+  const st = loadSessionState(conversationId);
+  st.v5HotHash = sessionMemory(st, resolved.projectRoot, ctx);
+  const views = renderMemoryViews(resolved.projectRoot, conversationId, status, settings, ctx);
   const injectedActive = renderActiveForInjection(activeDoc.content, settings, [], { projectRoot: resolved.projectRoot });
   const sections = [
     `【项目台账 · 开局注入（${path.basename(resolved.projectRoot)} · rev ${status.revision}）】`,
-    injectedActive.body,
+    views.state, injectedActive.body, views.map, views.goals, views.directory,
   ];
 
-  if (settings.injectMemoryMap) {
-    sections.push(renderMemoryMap(resolved.projectRoot, status, settings));
-  }
   if (settings.fileAnchor) {
-    const surfaceMap = renderSurfaceMap(resolved.projectRoot, { limit: 8 });
+    const surfaceMap = optional(() => renderSurfaceMap(resolved.projectRoot, { limit: 8 }));
     if (surfaceMap) sections.push(surfaceMap);
-  }
-  if (settings.injectGoalsSummary && status.counts.goals > 0) {
-    const gt = renderGoalTree(resolved.projectRoot);
-    sections.push(`### 目标树摘要\n${gt.markdown}`);
   }
   const handoff = getLatestHandoff(resolved.projectRoot);
   if (handoff) {
@@ -599,11 +669,10 @@ export function buildSessionStartInjection({ conversationId, cwd, workspacePaths
     );
   }
 
-  const fullText = sections.join("\n\n");
-  const st = loadSessionState(conversationId);
+  const fullText = packSections(sections.map((s, i) => [s, i === 2 ? 18 : 1]), Number(settings.maxReadChars || 32000) + 8000);
   st.lastInjectedHash = fnv1a(activeDoc.content);
   st.lastRevision = status.revision;
-  st.lastBroadcastSeq = getSettingsBroadcast().seq || 0;
+  st.lastBroadcastSeq = getSettingsBroadcast(platform).seq || 0;
   saveSessionState(conversationId, st);
 
   return fullText;
@@ -618,58 +687,73 @@ export function buildPreInvocationInjection({
   workspacePaths = [],
   transcriptPath = null,
   platform = null,
+  userMessage = "",
+  forcePostCompact = false,
   outMeta = null,
 }) {
   const resolved = resolveProjectRoot({ cwd: cwd || workspacePaths[0], conversationId, platform });
   const manifest = readManifest(resolved.projectRoot);
   if (!manifest) return null;
 
-  const status = getProjectStatus(resolved.projectRoot, conversationId);
-  const settings = resolveEffectiveSettings(manifest);
+  // 下方只解析这次 Hook 给出的轨迹，不让项目概览再读一次旧轨迹。
+  const status = getProjectStatus(resolved.projectRoot);
+  const settings = resolveEffectiveSettings(manifest, null, platform);
   const st = loadSessionState(conversationId);
   const activeDoc = readCoreDocument(resolved.projectRoot, "active");
   const curHash = fnv1a(activeDoc.content);
+  const ctx = optional(() => v5Context(resolved.projectRoot), null);
+  const hotHash = sessionMemory(st, resolved.projectRoot, ctx);
+  const changed = st.lastInjectedHash !== curHash || st.lastRevision !== status.revision;
 
   const pieces = [];
+  let postBudget = 0;
 
   // 1. 双重压缩感知（支持单会话多次压缩）：① compactCount 递增 ② 真实 activeContextTokens 骤降 ≥ 45%
   const pressure = estimateTranscriptPressure(transcriptPath, settings.estimatedContextChars, {
     compactionLimitTokens: settings.compactionLimitTokens || null,
   });
+  optional(() => updateWorkMeter(ctx, st, pressure, platform));
   const curCompactCount = pressure.compactCount || 0;
   const prevCompactCount = st.lastCompactCount || 0;
   const curTokens = pressure.mode === "tokens" ? (pressure.activeContextTokens || 0) : 0;
   const prevTokens = st.lastObservedTokens || 0;
   const tokenDropDetected = prevTokens >= 100000 && curTokens > 0 && curTokens <= prevTokens * 0.55;
-  const justCompacted =
-    pressure.available &&
-    (curCompactCount > prevCompactCount ||
-      tokenDropDetected ||
-      (pressure.compactDetected && !st.lastCompactDetected && prevCompactCount === 0));
+  const observedCompact = pressure.available && (curCompactCount > prevCompactCount || tokenDropDetected);
+  const justCompacted = (forcePostCompact === true || observedCompact) &&
+    !(platform === "codex" && settings.codexPostCompactReinject === false);
 
   if (outMeta && typeof outMeta === "object") {
     outMeta.justCompacted = Boolean(justCompacted);
   }
-  if (curTokens > 0) st.lastObservedTokens = curTokens;
+  if (pressure.available) st.lastCompactCount = curCompactCount;
+  // CHECKPOINT 与下一次真实低水位可能相隔多个 Hook。不要把同一次压缩判成两次。
+  if (justCompacted && (!curTokens || pressure.lastTurnStepIndex <= pressure.lastCompactStepIndex)) {
+    st.lastObservedTokens = 0;
+    st.ignoreTokensThrough = pressure.lastCompactStepIndex ?? -1;
+  } else if (curTokens > 0 && pressure.lastTurnStepIndex > (st.ignoreTokensThrough ?? -1)) {
+    st.lastObservedTokens = curTokens;
+  }
 
   if (justCompacted) {
     st.lastCompactDetected = true;
-    st.lastCompactCount = Math.max(curCompactCount, prevCompactCount + 1);
     st.firedPressureTiers = [];
+    st.v5Pushed = [];
+    st.v5Signal = null;
 
     const compactSource =
-      pressure.lastCompactKind === "manual"
+      forcePostCompact ? `${platform || "host"}:post-compact` : curCompactCount > prevCompactCount && pressure.lastCompactKind === "manual"
         ? "manual:slash-compact"
         : tokenDropDetected
           ? "auto:token-drop"
           : "auto:official-captured";
-    const compactOutcome = runHighFidelityCompaction({
+    const compactOutcome = optional(() => runHighFidelityCompaction({
       projectRoot: resolved.projectRoot,
       conversationId,
+      platform,
       source: compactSource,
       transcriptPath,
       previousTokens: prevTokens,
-    });
+    }), null);
 
     const limitTok = pressure.compactionLimitTokens || 256000;
     const budgetChars =
@@ -681,9 +765,11 @@ export function buildPreInvocationInjection({
             ? 10000
             : 14000;
 
-    const shadowedText =
-      compactOutcome?.shadowedMarkdown ||
-      renderShadowedIndex(conversationId, { transcriptPath, maxShown: settings.shadowedIndexMax || 12 });
+    const shadowedText = [
+      compactOutcome?.preCapsule && `压前胶囊：\`${compactOutcome.preCapsule}\``,
+      compactOutcome?.capsuleArtifact?.ok && `恢复胶囊：\`${compactOutcome.capsuleArtifact.capRelFromProj}\``,
+      compactOutcome?.shadowedMarkdown || renderShadowedIndex(conversationId, { transcriptPath, maxShown: settings.shadowedIndexMax || 12 }),
+    ].filter(Boolean).join("\n");
 
     const effectiveSettings = limitTok <= 300000 ? { ...settings, blockInjection: true } : settings;
     const assembled = assemblePostCompactionContext({
@@ -701,9 +787,10 @@ export function buildPreInvocationInjection({
     });
 
     pieces.push(assembled.text);
+    postBudget = budgetChars;
     st.lastInjectedHash = curHash;
     st.lastRevision = status.revision;
-  } else if (st.lastInjectedHash !== curHash || st.lastRevision !== status.revision) {
+  } else if (changed) {
     const selfWritten =
       Boolean(conversationId) &&
       manifest.lastWriterConversationId &&
@@ -723,13 +810,19 @@ export function buildPreInvocationInjection({
           projectRoot: resolved.projectRoot,
         }).body
       );
+      const views = renderMemoryViews(resolved.projectRoot, conversationId, status, settings, ctx);
+      pieces.push(...[views.state, views.map, views.goals, views.directory].filter(Boolean));
     }
+    if (selfWritten && hotHash !== st.v5HotHash) pieces.push(renderState(resolved.projectRoot, conversationId, ctx));
     st.lastInjectedHash = curHash;
     st.lastRevision = status.revision;
+  } else if (hotHash && hotHash !== st.v5HotHash) {
+    pieces.push(renderState(resolved.projectRoot, conversationId, ctx));
   }
+  st.v5HotHash = hotHash;
 
   // 2b. 设置广播同步
-  const broadcast = getSettingsBroadcast();
+  const broadcast = getSettingsBroadcast(platform);
   if ((broadcast.seq || 0) > (st.lastBroadcastSeq || 0)) {
     const diffSummary =
       Array.isArray(broadcast.changes) && broadcast.changes.length > 0
@@ -743,7 +836,8 @@ export function buildPreInvocationInjection({
 
   // 3. 水位档位提醒（消费 pressureTiers + highFidelityCompactRatio + nudgeMinRatio）
   const nudgeMin = Number(settings.nudgeMinRatio ?? 0.15);
-  if (pressure.available && settings.autoCompact && pressure.ratio >= nudgeMin) {
+  if (!justCompacted && pressure.available && settings.autoCompact && pressure.ratio >= nudgeMin &&
+      (!pressure.compactDetected || pressure.lastTurnStepIndex > pressure.lastCompactStepIndex)) {
     const srcLabel =
       pressure.compactionLimitSource === "configured"
         ? "面板配置"
@@ -768,7 +862,8 @@ export function buildPreInvocationInjection({
       const preRes = runHighFidelityCompaction({
         projectRoot: resolved.projectRoot,
         conversationId,
-        source: "auto:90%",
+        platform,
+        source: `auto:${Math.round(highTierVal * 100)}%`,
         transcriptPath,
       });
       if (preRes?.capsuleArtifact?.ok) {
@@ -809,11 +904,12 @@ export function buildPreInvocationInjection({
   }
 
   // 4. 上回合欠账提醒（turnEndPull > 0 开启）
-  if (Number(settings.turnEndPull) > 0 && st.turnOwed && st.touchedFilesThisTurn.length > 0) {
+  if (Number(settings.turnEndPull) > 0 && st.turnOwed && st.touchedFilesThisTurn.length > 0 && st.owedReminderAt !== st.fileModifiedAt) {
+    const missing = [st.needsLedgerWrite !== false && "`ledger_write`", st.needsTriage && "`ledger_triage`"].filter(Boolean);
     pieces.push(
-      `> 📝 **台账欠账提醒**：上一回合修改了 ${st.touchedFilesThisTurn.length} 个文件但尚未落盘台账/分流，本回合请记得同步 \`ledger_write\` 与 \`ledger_log_write\`。`
+      `> 📝 **台账欠账提醒**：修改了 ${st.touchedFilesThisTurn.length} 个文件，尚需完成 ${missing.join(" 与 ")}。`
     );
-    st.turnOwed = false;
+    st.owedReminderAt = st.fileModifiedAt; // 提醒不是落盘；Stop 仍需看真实欠账。
   }
 
   // 5. 变更回执无条件追加（取完即清）
@@ -822,6 +918,16 @@ export function buildPreInvocationInjection({
     st.pendingReceipts = [];
   }
 
+  const tail = optional(() => dynamicTail(ctx, st, userMessage, activeDoc.content, status.revision));
+  if (tail) pieces.push(tail);
   saveSessionState(conversationId, st);
-  return pieces.length > 0 ? pieces.join("\n\n") : null;
+  const text = pieces.filter(Boolean).join("\n\n");
+  if (postBudget && text.length > postBudget) {
+    const [body, ...extra] = pieces;
+    const footerAt = body.lastIndexOf("\n\n> ⚙️ 当前生效设置");
+    const footer = footerAt >= 0 ? body.slice(footerAt) : "";
+    const main = footer ? body.slice(0, footerAt) : body;
+    return clip(packSections([main, ...extra].map((s, i) => [s, i === 0 ? 8 : 1]), postBudget - footer.length) + footer, postBudget);
+  }
+  return text || null;
 }

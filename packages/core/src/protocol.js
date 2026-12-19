@@ -21,6 +21,7 @@ export const MANIFEST_CANDIDATES = [MANIFEST_FILE_V4, MANIFEST_FILE_LEGACY];
 /** 默认导出仍保留 MANIFEST_FILE 指向 V4，但所有读写均应通过 findManifestFile / manifestFileNameOf */
 export const MANIFEST_FILE = MANIFEST_FILE_V4;
 
+export const PROTOCOL_V5 = 5;
 export const PROTOCOL_V4 = 4;
 export const PROTOCOL_V3 = 3;
 export const PROTOCOL_V2 = 2;
@@ -55,7 +56,7 @@ export function hasAnyManifest(projectRoot) {
  */
 export function protocolVersionOf(manifest, manifestFileName = null) {
   if (!manifest || typeof manifest !== "object") return 0;
-  if (Number(manifest.protocolVersion) >= PROTOCOL_V4) return PROTOCOL_V4;
+  if (Number(manifest.protocolVersion) >= PROTOCOL_V4) return Number(manifest.protocolVersion);
   if (manifestFileName === MANIFEST_FILE_V4 || manifest._manifestFile === MANIFEST_FILE_V4) {
     return PROTOCOL_V4;
   }
@@ -71,12 +72,8 @@ export function protocolVersionOf(manifest, manifestFileName = null) {
  * - 否则若是 V3/V2 老项目 -> 原地写回 .dsh-ledger.json（零破坏旧版 DSH）
  */
 export function manifestFileNameOf(manifest, projectRoot = null) {
-  if (manifest?._manifestFile === MANIFEST_FILE_V4 || Number(manifest?.protocolVersion) >= PROTOCOL_V4) {
-    return MANIFEST_FILE_V4;
-  }
-  if (manifest?._manifestFile === MANIFEST_FILE_LEGACY) {
-    return MANIFEST_FILE_LEGACY;
-  }
+  // Version 5 describes the cards, not the manifest filename. Preserve the read source.
+  if (MANIFEST_CANDIDATES.includes(manifest?._manifestFile)) return manifest._manifestFile;
   if (projectRoot) {
     const found = findManifestFile(projectRoot);
     if (found) return found.fileName;
@@ -91,5 +88,6 @@ export function manifestFileNameOf(manifest, projectRoot = null) {
  */
 export function fingerprintBrandOf(manifest, projectRoot = null) {
   const fn = manifest?._manifestFile || (projectRoot ? findManifestFile(projectRoot)?.fileName : null);
+  if (fn === MANIFEST_FILE_LEGACY) return "v3";
   return protocolVersionOf(manifest, fn) >= PROTOCOL_V4 ? "v4" : "v3";
 }

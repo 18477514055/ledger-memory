@@ -32,13 +32,13 @@ export const PLATFORM_SETTING_PROFILES = {
     id: "codex",
     name: "OpenAI Codex CLI",
     badge: "MCP 桥接 + hooks.json 压缩与阻断",
-    mechanism: "通过 config.toml 挂载本地 MCP 与 hooks.json 生命周期钩子（PreToolUse 退出码 2 物理阻断写原则、PreCompact/PostCompact 压缩前后高保真重注）。",
+    mechanism: "通过 config.toml 挂载本地 MCP 与 hooks.json 生命周期钩子。PreToolUse 退出码 2 阻断写原则，压前固化，压后在下一个可注入事件恢复。",
   },
   pi: {
     id: "pi",
     name: "Pi Coding Agent",
     badge: "原生 TypeScript Extension",
-    mechanism: "通过进程内 TypeScript 扩展原生注册台账工具与 /ledger 命令，以 tool_call 钩子物理阻断原则改写并与记忆枢纽异步协同。",
+    mechanism: "通过进程内 TypeScript 扩展注册 23 个台账工具与 /ledger 命令，使用原生消息、压缩事件和收尾事件恢复记忆，拦截误改原则。",
   },
   opencode: {
     id: "opencode",
@@ -864,12 +864,12 @@ export const SETTING_SPECS = [
     key: "stopRecoveryGate",
     page: "exclusive",
     group: "agy-hook",
-    platforms: ["antigravity", "codex"],
+    platforms: ["antigravity", "codex", "pi"],
     exclusive: true,
     kind: "boolean",
-    label: "Stop Hook 收尾防漏强追回",
+    label: "回合收尾防漏追回",
     default: true,
-    hint: "【Hook 平台专属】本回合改过代码文件却未落盘台账时，由 Stop 钩子自动追回一次完成同步。",
+    hint: "本回合改过代码文件却未落盘台账时，使用宿主的 Stop 或 Pi 收尾事件提醒补记。",
   },
   {
     key: "enableTailFocus",
@@ -922,7 +922,7 @@ export const SETTING_SPECS = [
     kind: "boolean",
     label: "PreCompact 压缩前自动固化逐字胶囊",
     default: true,
-    hint: "【Codex 专属】在 Codex 触发压缩前自动落盘 V4/V3 逐字胶囊与被压段路标。",
+    hint: "【Codex 专属】在 Codex 触发压缩前预存逐字胶囊；只有确认压缩完成后才推进周期。",
   },
   {
     key: "codexPostCompactReinject",
@@ -933,7 +933,7 @@ export const SETTING_SPECS = [
     kind: "boolean",
     label: "PostCompact 压缩后自动高保真重注",
     default: true,
-    hint: "【Codex 专属】在 Codex 压缩完成后立刻将台账与末尾焦点推回上下文。",
+    hint: "【Codex 专属】PostCompact 只登记待恢复；在 SessionStart(compact) 或后续可注入事件重注台账与可用胶囊。",
   },
 
   // ══════════════════════════════════════════════════════════════════════

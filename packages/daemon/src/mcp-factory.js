@@ -2,9 +2,9 @@
  * Antigravity 项目台账 MCP Server（agy-ledger-memory）
  *
  * 暴露：
- * - 23 个标准模型工具（与 DSH dsh-ledger-memory v1.7.0 口径 100% 对应）
+ * - 23 个标准模型工具（DSH 1.9.0 V5，兼容旧 MCP 参数）
  * - 1 个统一「台账工作台」MCP App 入口工具（aux_pane 侧边栏 + global 左侧全局）
- * - 10 个 app-only 前端专属工具（visibility: ["app"]，模型不可见/不可调用，构筑原则审批物理防线）
+ * - 17 个 app-only 前端专属工具（visibility: ["app"]）
  * - 1 个 ui://ledger/workbench.html 单文件 HTML 资源
  */
 import fs from "node:fs";
@@ -12,11 +12,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { z } from "zod";
+import { z } from "zod/v3";
 
 import {
   CORE_VERSION,
   SETTING_SPECS,
+  V5_CONFIDENCE_LIST,
+  V5_STATUS_LIST,
   appendJournalEntry,
   archiveActiveEntries,
   boardActivityLogs,
@@ -32,9 +34,11 @@ import {
   getMemoryItemDetail,
   getPrincipleAuthStatus,
   getProjectStatus,
+  getSessionContext,
   getWorkbenchBootstrap,
   grantPrincipleAuthWindow,
   initProjectLedger,
+  isPluginInstallDir,
   listCards,
   listCoreMemoryItems,
   listExtensions,
@@ -43,6 +47,7 @@ import {
   manageExtensionFromBoard,
   markLedgerProgress,
   migrateProjectLedger,
+  normalizeSessionKey,
   proposePrinciple,
   queryActivityLogs,
   readCard,
@@ -57,11 +62,15 @@ import {
   renderGoalTree,
   resolveEffectiveSettings,
   resolveProjectRoot,
+  resolveRealSafe,
   runHighFidelityCompaction,
+  runV5Tool,
   saveOrPreviewMemoryItem,
   savePanelSettings,
+  saveV5HotState,
   searchMemory,
   setSessionLock,
+  shaHex,
   writeActiveLedger,
   writeCapabilityManifest,
   writeCard,
@@ -123,12 +132,104 @@ function errResult(message, extra = {}) {
   };
 }
 
-function resolveTargetRoot(args = {}) {
-  return resolveProjectRoot({
-    projectRoot: args.projectRoot,
-    cwd: args.cwd || process.cwd(),
-    conversationId: args.conversationId || process.env.AGY_CONVERSATION_ID,
-  }).projectRoot;
+const sessionInput = {
+  conversationId: z.string().trim().min(1).optional().describe("宿主会话 ID，与 Hook 使用同一值"),
+  sessionId: z.string().trim().min(1).optional().describe("conversationId 的别名"),
+  platform: z.string().trim().regex(/^[\w-]+$/).optional().describe("宿主平台，如 antigravity、codex、pi；会话按平台隔离"),
+  cwd: z.string().min(1).optional().describe("调用方工作目录，作为相对路径的基准"),
+};
+const projectInput = {
+  ...sessionInput,
+  projectRoot: z.string().min(1).optional().describe("显式项目根，可相对 cwd"),
+  root: z.string().min(1).optional().describe("DSH 兼容：projectRoot 的别名"),
+};
+const statusSchema = z.enum(V5_STATUS_LIST);
+const headerFields = {
+  status: statusSchema.optional(),
+  customLabel: z.string().optional().describe("status=custom 时必填"),
+  confidence: z.enum(V5_CONFIDENCE_LIST).optional(),
+  scope: z.array(z.string()).optional(),
+  triggers: z.array(z.string()).optional(),
+  files: z.array(z.string()).optional(),
+  supersedes: z.array(z.string()).optional(),
+  summary: z.string().optional(),
+  progress: z.string().optional(),
+  rationale: z.string().optional(),
+};
+const hotStateSchema = z.object({
+  cursor: z.string().optional(),
+  nextAction: z.string().optional(),
+  deadEnds: z.array(z.string()).optional(),
+  tempRules: z.array(z.string()).optional(),
+}).strict().optional().describe("V5：写入成功时同步刷新 STATE.md 当前会话的热现场；预览不刷新");
+
+// 发行版 Codex 桥独占此文件名；通用 stdio/HTTP 仍以宿主提供的平台为准。
+const defaultPlatform = process.env.LEDGER_PLATFORM || (path.basename(process.argv[1] || "") === "mcp-bridge.mjs" ? "codex" : null);
+
+function resolveRequest(input) {
+  const platform = (input.platform || defaultPlatform ||
+    (process.env.AGY_CONVERSATION_ID && "antigravity") || (process.env.CODEX_THREAD_ID && "codex") || "generic").toLowerCase();
+  const rawId = input.conversationId || input.sessionId || process.env.LEDGER_SESSION_ID ||
+    (platform === "antigravity" && process.env.AGY_CONVERSATION_ID) || (platform === "codex" && process.env.CODEX_THREAD_ID);
+  // 与 hook-lifecycle.identity 相同：宿主原始 ID 中可含冒号，且已限定平台时不重复加前缀。
+  const prefix = `${platform}:`;
+  const id = rawId || `anonymous-${shaHex(input.cwd || process.cwd())}`;
+  let sessionId = normalizeSessionKey(id.startsWith(prefix) ? id : prefix + id, platform);
+  // 无 ID 的老版 AGY 仅在插件目录启动且无显式路径时，允许沿用同平台 Hook 的最近会话。
+  const implicit = !rawId && !input.cwd && !input.projectRoot && !input.root &&
+    platform === "antigravity" && isPluginInstallDir(process.cwd());
+  const ctx = getSessionContext(implicit ? null : sessionId, platform);
+  if (implicit && ctx?.platform === platform && ctx.sessionKey?.startsWith(prefix)) sessionId = ctx.sessionKey;
+  const exact = ctx?.sessionKey === sessionId;
+  const cwd = input.cwd || (exact && ctx.cwd) || process.cwd();
+  const projectRoot = input.projectRoot || input.root;
+  if (isPluginInstallDir(cwd) && !path.isAbsolute(projectRoot || "")) {
+    throw new Error("未定位到当前会话工作目录，请显式传 cwd 或绝对 projectRoot。");
+  }
+  const resolved = resolveProjectRoot({ projectRoot, cwd, conversationId: sessionId, platform });
+  if (resolved.source.startsWith("hook-context") && (input.cwd || !exact)) {
+    resolved.projectRoot = resolveRealSafe(cwd);
+    resolved.source = "cwd-uninitialized";
+  }
+  const args = { ...input, cwd, platform, conversationId: sessionId, sessionId, projectRoot: resolved.projectRoot };
+  const context = { projectRoot: resolved.projectRoot, sessionId, platform };
+  return { root: resolved.projectRoot, args, resolved, context };
+}
+
+function toolResult(res, fallback) {
+  return res?.ok ? okResult(res) : errResult(res?.error || res?.reason || res?.skipped || fallback, res);
+}
+
+function noteProgress(args, res, kind, receipt) {
+  if (!res?.ok || res.skipped || res.preview || args.preview) return;
+  try {
+    // 调用方可显式操作别的项目，但不能因此清掉 Hook 所在项目的欠账。
+    const { sessionId, platform, projectRoot } = args;
+    const ctx = getSessionContext(sessionId, platform);
+    if (ctx?.cwd && ctx.sessionKey === sessionId) {
+      const own = resolveProjectRoot({ conversationId: sessionId, platform, cwd: ctx.cwd });
+      if (path.relative(own.projectRoot, projectRoot)) return;
+    }
+    markLedgerProgress(sessionId, { kind, receipt });
+  } catch (e) {
+    res.progressWarning = e.message;
+  }
+}
+
+function noteWrite(args, res, receipt) {
+  if (!res?.ok || args.preview || res.preview || res.skipped) return;
+  if (args.hotState) {
+    try {
+      const state = saveV5HotState(args.projectRoot, args.sessionId, args.hotState, args.platform);
+      if (state?.ok === false) res.hotStateWarning = state.error || state.reason || "热现场更新失败";
+    } catch (e) {
+      // 主写入已完成，不能报整体失败导致调用方重放流水。
+      res.hotStateWarning = e.message;
+    }
+  }
+  // 卡片、流水和 L1 仅算压缩周期已落盘，不抵台账正文欠账。
+  const kind = args.target === "active" || args.target === "ledger" ? "write" : "log";
+  noteProgress(args, res, kind, receipt);
 }
 
 function loadWorkbenchHtml() {
@@ -202,15 +303,14 @@ export function createLedgerMcpServer({
     "ledger_status",
     {
       title: "查询项目台账状态",
-      description: "只读报告当前项目的台账状态（V3/V2、修订号、行数上限、卡片数量、日志开关与锁定状态）。",
+      description: "只读报告当前项目的台账状态（协议代次、修订号、行数上限、卡片数量、日志开关与锁定状态）。",
       inputSchema: {
-        projectRoot: z.string().optional().describe("可选，显式指定项目根目录"),
-        conversationId: z.string().optional().describe("可选，会话 ID"),
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
+        const { root, args } = resolveRequest(input);
         const res = getProjectStatus(root, args.conversationId);
         return okResult(res);
       } catch (e) {
@@ -229,13 +329,13 @@ export function createLedgerMcpServer({
         target: z.enum(["active", "ledger", "journal", "principles", "decisions", "goals", "lessons"]).default("active"),
         entry: z.string().optional().describe("卡片编号（如 D1 / g1 / L1），不传则列出该类卡片目录"),
         editable: z.boolean().optional().describe("是否返回完整结构化字段与 ETag"),
-        projectRoot: z.string().optional(),
-        conversationId: z.string().optional(),
+        includeRetired: z.boolean().optional().describe("列卡时同时返回已替代/已废弃的历史卡"),
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
+        const { root, args } = resolveRequest(input);
         const target = args.target === "ledger" ? "active" : args.target;
         if (target === "active" || target === "journal" || target === "principles") {
           const doc = readCoreDocument(root, target);
@@ -250,11 +350,13 @@ export function createLedgerMcpServer({
           if (!card) return errResult(`未找到卡片 ${target}/${args.entry}`);
           return okResult({ ok: true, card });
         }
-        const cards = listCards(root, target).map((c) => ({
+        const cards = listCards(root, target, args).map((c) => ({
           key: c.key,
           title: c.title,
           stars: c.stars,
           isDeprecated: c.isDeprecated,
+          v5Status: c.v5Status,
+          replacedBy: c.replacedBy,
           updatedAt: c.updatedAt,
           etag: c.etag,
         }));
@@ -270,7 +372,7 @@ export function createLedgerMcpServer({
     "ledger_write",
     {
       title: "写入台账、决策卡、流水或原则",
-      description: "写回活跃台账(active)、决策卡(decisions)、回合流水(journal)或经授权的根本原则(principles)。支持 ifRevision/ifMatch 冲突保护与 preview 预览。",
+      description: "活跃台账支持 ifRevision，卡片支持 ifMatch 与 preview。决策卡可传 v5 设置 11 态抬头、触发词与替代关系。流水只追加，原则须先授权。成功写入可带 hotState 刷新本会话的 STATE.md。",
       inputSchema: {
         target: z.enum(["active", "ledger", "journal", "decisions", "goals", "lessons", "principles"]).default("active"),
         mode: z.enum(["append", "replace"]).default("append"),
@@ -283,16 +385,20 @@ export function createLedgerMcpServer({
         ifRevision: z.number().optional().describe("活跃台账期望修订号"),
         ifMatch: z.string().optional().describe("期望 ETag（CAS 冲突保护）"),
         preview: z.boolean().optional().describe("仅生成协议格式预览，不落盘"),
-        projectRoot: z.string().optional(),
-        conversationId: z.string().optional(),
+        v5: z.object(headerFields).strict().optional().describe("仅 target=decisions：V5 决策卡抬头"),
+        hotState: hotStateSchema,
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
+        const { root, args, context } = resolveRequest(input);
         const target = args.target === "ledger" ? "active" : args.target;
-        let res;
-        if (target === "active") {
+        if (args.preview && (target === "journal" || target === "principles")) {
+          return errResult(`${target} 不支持预览，未写入。`);
+        }
+        let res = runV5Tool("ledger_write", args, context);
+        if (res === undefined && target === "active") {
           res = writeActiveLedger(root, {
             mode: args.mode,
             content: args.content ?? args.body ?? "",
@@ -302,17 +408,17 @@ export function createLedgerMcpServer({
             conversationId: args.conversationId,
             preview: args.preview,
           });
-        } else if (target === "journal") {
+        } else if (res === undefined && target === "journal") {
           res = appendJournalEntry(root, {
             content: args.content ?? args.body ?? "",
             conversationId: args.conversationId,
           });
-        } else if (target === "principles") {
+        } else if (res === undefined && target === "principles") {
           res = writePrinciplesWithAuth(root, {
             content: args.content ?? args.body ?? "",
             conversationId: args.conversationId,
           });
-        } else {
+        } else if (res === undefined) {
           res = writeCard(root, target, args.entry, {
             title: args.title,
             fields: args.fields,
@@ -322,13 +428,8 @@ export function createLedgerMcpServer({
             preview: args.preview,
           });
         }
-        if (res?.ok && !args.preview && args.conversationId) {
-          markLedgerProgress(args.conversationId, {
-            kind: "write",
-            receipt: `写入 ${target}${args.entry ? `/${args.entry}` : ""}${args.summary ? `：${args.summary}` : ""}`,
-          });
-        }
-        return res?.ok ? okResult(res) : errResult(res?.error || "写入失败", res);
+        noteWrite(args, res, `写入 ${target}${args.entry ? `/${args.entry}` : ""}${args.summary ? `：${args.summary}` : ""}`);
+        return toolResult(res, "写入失败");
       } catch (e) {
         return errResult(e.message);
       }
@@ -347,13 +448,12 @@ export function createLedgerMcpServer({
         memoryRoot: z.string().optional(),
         maxActiveLines: z.number().optional(),
         initialActiveContent: z.string().optional(),
-        projectRoot: z.string().optional(),
-        conversationId: z.string().optional(),
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
+        const { root, args } = resolveRequest(input);
         const res = initProjectLedger(root, args);
         return okResult(res);
       } catch (e) {
@@ -367,21 +467,42 @@ export function createLedgerMcpServer({
     "ledger_archive",
     {
       title: "归档旧台账条目",
-      description: "将最旧的已完成条目移入只追加归档目录 _ledger-archive/YYYY-MM/weekN（只追加不删除；支持 verifySource 守卫校验连续原文）。",
+      description: "V5：先 plan=true 只读列出区块与冷却候选，再以 blocks 和本次 ifRevision 选块归档；每批后重新规划，编号会变。也可传连续原文 entries 与精简后全文 newActive，兼容 entriesText/remainingActiveText。",
       inputSchema: {
-        entriesText: z.string().describe("要移入归档的已完成条目正文"),
+        plan: z.boolean().optional().describe("只读列出区块、修订号与冷却建议"),
+        taskContext: z.string().optional().describe("当前任务关键词，保护高相关区块"),
+        blocks: z.array(z.string()).min(1).optional().describe("如 B2 或唯一二级标题片段；未匹配或有歧义则整批取消"),
+        tier: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional().describe("1 原位摘要，2 末尾指针（默认），3 纯归档"),
+        summary: z.string().optional().describe("tier=1 的折叠摘要"),
+        pointer: z.string().optional().describe("tier=2 的单行指针"),
+        ifRevision: z.number().int().optional().describe("取自最近一次 plan 的 revision"),
+        force: z.boolean().optional().describe("仅在已确认需要强制归档时开启"),
+        entries: z.string().optional().describe("活跃台账中的逐字连续原文"),
+        newActive: z.string().optional(),
+        label: z.string().optional(),
+        entriesText: z.string().optional().describe("旧版参数：要移入归档的正文"),
         remainingActiveText: z.string().optional().describe("可选，精简后的剩余活跃台账全文"),
         reason: z.string().optional(),
         verifySource: z.boolean().optional().default(false).describe("是否严格校验 entriesText 逐字连续存在于原活跃台账"),
-        projectRoot: z.string().optional(),
-        conversationId: z.string().optional(),
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
-        const res = archiveActiveEntries(root, args);
-        return res.ok ? okResult(res) : errResult(res.error || "归档失败", res);
+        const { root, args, context } = resolveRequest(input);
+        const v5 = runV5Tool("ledger_archive", args, context);
+        if (v5 !== undefined) return toolResult(v5, "区块归档失败");
+        if (args.ifRevision !== undefined && args.ifRevision !== (readManifest(root)?.revision || 1)) {
+          return errResult("修订号已变化，请重新读取台账。", { conflict: true, nothingWritten: true });
+        }
+        const res = archiveActiveEntries(root, {
+          ...args,
+          entriesText: args.entries ?? args.entriesText,
+          remainingActiveText: args.newActive ?? args.remainingActiveText,
+          reason: args.label ?? args.reason,
+          verifySource: args.entries !== undefined || args.verifySource,
+        });
+        return toolResult(res, "归档失败");
       } catch (e) {
         return errResult(e.message);
       }
@@ -393,17 +514,16 @@ export function createLedgerMcpServer({
     "ledger_conform",
     {
       title: "检查台账合规性",
-      description: "检查既有项目台账是否符合 V3/V2 预期与指纹健康度；支持清单丢失时通过指纹反查重建，以及 stampAll=true 仅在记忆目录内补铺三处指纹。",
+      description: "检查台账结构与指纹健康度；支持清单丢失时通过指纹反查重建，以及 stampAll=true 仅在记忆目录内补铺三处指纹。",
       inputSchema: {
         fix: z.boolean().optional().default(false),
         stampAll: z.boolean().optional().default(false).describe("配合 fix=true 为记忆目录内未签指纹的文件补铺三处指纹"),
-        projectRoot: z.string().optional(),
-        conversationId: z.string().optional(),
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
+        const { root, args } = resolveRequest(input);
         return okResult(conformProjectLedger(root, { fix: args.fix, stampAll: args.stampAll }));
       } catch (e) {
         return errResult(e.message);
@@ -416,18 +536,37 @@ export function createLedgerMcpServer({
     "ledger_migrate",
     {
       title: "协议与架构迁移工具",
-      description: "检测旧代次协议并执行：V3/V2→V4 中立协议升级(op='v4'，零目录搬家)、V2→V3 隔离目录迁移(op='v3')、或拆分卡片(op='split')，默认 dryRun=true 干跑预览。",
+      description: "op=v5 读取待补抬头的下一批卡片；v5_commit 提交 updates，补齐后升至 V5。rebind_project 预览旧项目号重签，须 apply=true 才生效。保留旧 v4/v3/split，默认只预览。",
       inputSchema: {
-        op: z.enum(["v4", "v3", "split"]).default("v4"),
-        dryRun: z.boolean().optional().default(true),
-        projectRoot: z.string().optional(),
-        conversationId: z.string().optional(),
+        op: z.enum(["detect", "v4", "v3", "split", "v5", "v5_commit", "rebind_project"]).default("v4"),
+        dryRun: z.boolean().optional().describe("旧 v4/v3/split 操作默认 true"),
+        apply: z.boolean().optional().describe("迁移或重签时明确确认执行，默认 false；v5_commit 本身即提交"),
+        fromProjectId: z.string().regex(/^[a-fA-F0-9]{16}$/).optional().describe("需重签的历史项目号，16 位十六进制"),
+        allowStaleSeal: z.boolean().optional().describe("人工复核后才允许重签正文已变化的历史卡片"),
+        batchSize: z.number().int().min(1).max(30).optional().describe("v5 每批卡数，默认 20，最多 30"),
+        updates: z.array(z.object({
+          ...headerFields,
+          status: statusSchema,
+          relPath: z.string().optional(),
+          kind: z.enum(["decisions", "lessons", "goals"]).optional(),
+          key: z.string().optional(),
+          title: z.string().optional(),
+          replacedBy: z.string().optional(),
+        }).strict()).optional().describe("v5_commit：当前批次卡片定位信息与 V5 抬头"),
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
-        return okResult(migrateProjectLedger(root, { op: args.op, dryRun: args.dryRun }));
+        const { root, args, context } = resolveRequest(input);
+        if (args.dryRun && (args.apply || args.op === "v5_commit")) return errResult("dryRun=true 与提交操作冲突，未写入。");
+        const v5 = runV5Tool("ledger_migrate", args, context);
+        if (v5 !== undefined) return toolResult(v5, "V5 迁移失败");
+        const detect = args.op === "detect";
+        return toolResult(migrateProjectLedger(root, {
+          op: detect ? "v4" : args.op,
+          dryRun: detect || (args.dryRun ?? !args.apply),
+        }), "迁移失败");
       } catch (e) {
         return errResult(e.message);
       }
@@ -446,12 +585,12 @@ export function createLedgerMcpServer({
         rootCause: z.string(),
         conclusion: z.string(),
         processSteps: z.string().optional(),
-        projectRoot: z.string().optional(),
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
+        const { root, args } = resolveRequest(input);
         return okResult(writeProblemNote(root, args));
       } catch (e) {
         return errResult(e.message);
@@ -471,14 +610,15 @@ export function createLedgerMcpServer({
         limit: z.number().optional().describe("单页条数（默认取设置 logDefaultLimit）"),
         cursor: z.number().optional().default(0).describe("分页偏移游标"),
         query: z.string().optional(),
-        projectRoot: z.string().optional(),
-        conversationId: z.string().optional(),
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
-        return okResult(queryActivityLogs(root, args));
+        const { root, args } = resolveRequest(input);
+        return okResult(queryActivityLogs(root, {
+          ...args, conversationId: input.conversationId || input.sessionId ? args.sessionId : null,
+        }));
       } catch (e) {
         return errResult(e.message);
       }
@@ -490,23 +630,34 @@ export function createLedgerMcpServer({
     "ledger_log_write",
     {
       title: "写入回合小结（L1）",
-      description: "追加一条带秒级时间戳的 L1 回合工作小结与下一步；压缩或新会话时会自动抽取为「最近的工作」。",
+      description: "只追加一条 L1 回合小结；传 title 与目标/结果/阻塞/下一步，兼容旧 summary/nextStep。成功后可同时用 hotState 刷新当前会话的 STATE.md。",
       inputSchema: {
-        summary: z.string().describe("本回合完成了什么（一句话核心产出）"),
+        title: z.string().optional().describe("本回合主题，和旧版 summary 至少传一项"),
+        goal: z.string().optional(),
+        did: z.string().optional(),
+        issues: z.string().optional(),
+        next: z.string().optional(),
+        hotState: hotStateSchema,
+        summary: z.string().optional().describe("旧版：本回合完成了什么"),
         nextStep: z.string().optional().describe("下一步建议"),
-        files: z.array(z.string()).optional().describe("涉及的变更文件"),
-        projectRoot: z.string().optional(),
-        conversationId: z.string().optional(),
+        files: z.union([z.string(), z.array(z.string())]).optional().describe("涉及的变更文件，可用文本或旧版路径数组"),
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
-        const res = writeTurnSummaryL1(root, args);
-        if (res.ok && args.conversationId) {
-          markLedgerProgress(args.conversationId, { kind: "write" });
-        }
-        return okResult(res);
+        const { root, args } = resolveRequest(input);
+        const title = args.title?.trim() || args.summary?.trim();
+        if (!title) return errResult("请提供 title 或 summary。");
+        const res = writeTurnSummaryL1(root, {
+          conversationId: args.sessionId,
+          summary: [title, args.goal && `目标：${args.goal}`, args.did && `完成：${args.did}`,
+            args.issues && `阻塞：${args.issues}`].filter(Boolean).join("；"),
+          nextStep: args.next ?? args.nextStep,
+          files: typeof args.files === "string" ? [args.files] : args.files,
+        });
+        noteWrite(args, res, `追加 L1：${title}`);
+        return toolResult(res, "L1 写入失败");
       } catch (e) {
         return errResult(e.message);
       }
@@ -525,16 +676,15 @@ export function createLedgerMcpServer({
         fromSeq: z.number().optional(),
         toSeq: z.number().optional(),
         transcriptPath: z.string().optional(),
-        conversationId: z.string().optional(),
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const cid = args.conversationId || process.env.AGY_CONVERSATION_ID || "default";
-        const root = resolveTargetRoot(args);
+        const { root, args } = resolveRequest(input);
         const manifest = readManifest(root);
         const settings = resolveEffectiveSettings(manifest);
-        const res = recallTranscript(cid, {
+        const res = recallTranscript(args.sessionId, {
           ...args,
           maxChars: settings.recallMaxChars,
         });
@@ -558,13 +708,12 @@ export function createLedgerMcpServer({
         pending: z.array(z.string()).optional(),
         risks: z.array(z.string()).optional(),
         nextSteps: z.array(z.string()).optional(),
-        projectRoot: z.string().optional(),
-        conversationId: z.string().optional(),
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
+        const { root, args } = resolveRequest(input);
         return okResult(writeHandoff(root, args));
       } catch (e) {
         return errResult(e.message);
@@ -584,19 +733,16 @@ export function createLedgerMcpServer({
         done: z.array(z.string()).optional().default([]).describe("标记已完成并安全退出 keep 池的条目（自动落 _stash/ + L0 审计）"),
         stash: z.array(z.union([z.string(), z.object({ title: z.string().optional(), content: z.string() })])).optional().default([]),
         drop: z.array(z.string()).optional().default([]),
-        projectRoot: z.string().optional(),
-        conversationId: z.string().optional(),
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
+        const { root, args } = resolveRequest(input);
         const cycleCount = args.conversationId ? loadCycleState(args.conversationId).cycleCount || 0 : 0;
         const res = executeTriage(root, { ...args, cycleCount });
-        if (res.ok && args.conversationId) {
-          markLedgerProgress(args.conversationId, { kind: "triage" });
-        }
-        return okResult(res);
+        noteProgress(args, res, "triage");
+        return toolResult(res, "分流失败");
       } catch (e) {
         return errResult(e.message);
       }
@@ -611,19 +757,14 @@ export function createLedgerMcpServer({
       description: "将本场对话持久化锁定到指定子项目目录（保存在 PLUGIN_DATA，不污染工作区）；传 target='off' 解除锁定。",
       inputSchema: {
         target: z.string().optional().describe("子项目路径或 'off' 解除锁定；不传则查看当前状态"),
-        conversationId: z.string().optional(),
-        cwd: z.string().optional(),
+        ...sessionInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const cid = args.conversationId || process.env.AGY_CONVERSATION_ID || "default";
-        if (!args.target) {
-          const resolved = resolveProjectRoot({ cwd: args.cwd || process.cwd(), conversationId: cid });
-          return okResult({ ok: true, conversationId: cid, ...resolved });
-        }
-        const res = setSessionLock(cid, args.target, args.cwd || process.cwd());
-        return okResult({ ok: true, conversationId: cid, ...res });
+        const { args, resolved } = resolveRequest(input);
+        const res = args.target ? setSessionLock(args.sessionId, args.target, args.cwd) : resolved;
+        return okResult({ ok: true, conversationId: args.sessionId, ...res });
       } catch (e) {
         return errResult(e.message);
       }
@@ -638,21 +779,21 @@ export function createLedgerMcpServer({
       description: "读取目标树(op='tree'/list)或新建/更新目标卡片(op='write')。",
       inputSchema: {
         op: z.enum(["tree", "list", "read", "write"]).default("tree"),
+        includeRetired: z.boolean().optional(),
         key: z.string().optional().describe("目标编号，如 g1"),
         title: z.string().optional(),
         parent: z.string().optional().describe("父目标编号"),
         status: z.string().optional().describe("进行中 / 已完成 / 阻塞 / 作废"),
         body: z.string().optional(),
         ifMatch: z.string().optional(),
-        projectRoot: z.string().optional(),
-        conversationId: z.string().optional(),
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
+        const { root, args } = resolveRequest(input);
         if (args.op === "tree" || args.op === "list") {
-          return okResult({ ok: true, ...renderGoalTree(root) });
+          return okResult({ ok: true, ...renderGoalTree(root, args) });
         }
         if (args.op === "read") {
           const card = readCard(root, "goals", args.key);
@@ -679,32 +820,50 @@ export function createLedgerMcpServer({
     "ledger_lessons",
     {
       title: "维护经验与教训卡片",
-      description: "列出/读取/写入经验教训卡（经验需注明出处，教训需注明根因）。",
+      description: "V5 经验/教训卡：add 新增，revise 纠偏留痕，supersede 新条替代旧条，retire 退役。rm 要求 id，逻辑退役而非物理删除。list 默认隐藏退役卡，includeRetired=true 查看历史。兼容旧 read/write。",
       inputSchema: {
-        op: z.enum(["list", "read", "write"]).default("list"),
+        op: z.enum(["list", "add", "rm", "revise", "supersede", "retire", "read", "write"]).default("list"),
+        id: z.string().optional().describe("revise/supersede/retire/rm 的目标编号，如 L7 或 E2"),
+        type: z.enum(["经验", "教训"]).optional().describe("新增默认教训，list 可按类型过滤"),
+        kind: z.string().optional().describe("教训：尺子错/夹具错/守卫错/假设错/记录错/其他；经验：机制/入口/约定/速查/其他"),
+        symptom: z.string().optional(),
+        cause: z.string().optional().describe("新增教训必填根因"),
+        source: z.string().optional().describe("新增经验必填出处：文件行号、探针或实测命令"),
+        fix: z.string().optional(),
+        scope: z.string().optional(),
+        files: headerFields.files,
+        triggers: headerFields.triggers,
+        summary: z.string().optional().describe("不超过 60 字的独立结论，用于动态唤醒"),
+        status: statusSchema.optional().describe("默认 active；退役默认 deprecated"),
+        customLabel: headerFields.customLabel,
+        supersedes: headerFields.supersedes,
+        reason: z.string().optional().describe("说明纠偏、替代或退役原因"),
+        includeRetired: z.boolean().optional(),
+        preview: z.boolean().optional().describe("仅预览格式，不落盘"),
         key: z.string().optional().describe("卡片编号，如 L1"),
         title: z.string().optional(),
-        category: z.enum(["经验", "教训"]).optional().default("教训"),
+        category: z.enum(["经验", "教训"]).optional(),
         sourceOrRootCause: z.string().optional().describe("出处（经验）或根因（教训）"),
         body: z.string().optional(),
         ifMatch: z.string().optional(),
-        projectRoot: z.string().optional(),
-        conversationId: z.string().optional(),
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
-        if (args.op === "list") {
-          return okResult({ ok: true, cards: listCards(root, "lessons") });
-        }
+        const { root, args, context } = resolveRequest(input);
+        const v5 = runV5Tool("ledger_lessons", args, context);
+        if (v5 !== undefined) return toolResult(v5, "经验教训操作失败");
+        if (args.op === "list") return okResult({ ok: true, cards: listCards(root, "lessons") });
         if (args.op === "read") {
-          const card = readCard(root, "lessons", args.key);
-          return card ? okResult({ ok: true, card }) : errResult(`未找到经验教训卡 ${args.key}`);
+          const card = readCard(root, "lessons", args.key || args.id);
+          return card ? okResult({ ok: true, card }) : errResult(`未找到经验教训卡 ${args.key || args.id}`);
         }
-        const fields = { "类型": args.category };
+        if (args.op !== "write") return errResult(`不支持的经验教训操作：${args.op}`);
+        const category = args.category || args.type || "教训";
+        const fields = { "类型": category };
         if (args.sourceOrRootCause) {
-          fields[args.category === "经验" ? "出处" : "根因"] = args.sourceOrRootCause;
+          fields[category === "经验" ? "出处" : "根因"] = args.sourceOrRootCause;
         }
         const res = writeCard(root, "lessons", args.key, {
           title: args.title,
@@ -728,14 +887,14 @@ export function createLedgerMcpServer({
       inputSchema: {
         kind: z.enum(["decisions", "goals", "lessons"]).default("decisions"),
         modelScores: z.record(z.string(), z.number()).optional(),
+        includeRetired: z.boolean().optional(),
         writeCache: z.boolean().optional().default(true),
-        projectRoot: z.string().optional(),
-        conversationId: z.string().optional(),
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
+        const { root, args } = resolveRequest(input);
         return okResult(buildCardIndex(root, args.kind, args));
       } catch (e) {
         return errResult(e.message);
@@ -754,13 +913,12 @@ export function createLedgerMcpServer({
         scopes: z.array(z.string()).optional(),
         page: z.number().optional().default(1),
         pageSize: z.number().optional().default(20),
-        projectRoot: z.string().optional(),
-        conversationId: z.string().optional(),
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
+        const { root, args } = resolveRequest(input);
         return okResult(searchMemory(root, args));
       } catch (e) {
         return errResult(e.message);
@@ -785,13 +943,12 @@ export function createLedgerMcpServer({
         content: z.string().optional(),
         writeMode: z.enum(["append", "replace"]).optional().default("append"),
         deleteFiles: z.boolean().optional().default(false),
-        projectRoot: z.string().optional(),
-        conversationId: z.string().optional(),
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
+        const { root, args } = resolveRequest(input);
         if (args.op === "list") return okResult({ ok: true, items: listExtensions(root) });
         if (args.op === "register") return okResult(registerExtension(root, args));
         if (args.op === "read") return okResult(readExtension(root, { id: args.id, key: args.key }));
@@ -814,13 +971,12 @@ export function createLedgerMcpServer({
         title: z.string(),
         content: z.string(),
         rationale: z.string().optional(),
-        projectRoot: z.string().optional(),
-        conversationId: z.string().optional(),
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
+        const { root, args } = resolveRequest(input);
         return okResult(proposePrinciple(root, args));
       } catch (e) {
         return errResult(e.message);
@@ -836,13 +992,12 @@ export function createLedgerMcpServer({
       description: "检查当前项目是否存在使用者开启的限时授权窗口；若未开启，返回引导说明请使用者在工作台开启。",
       inputSchema: {
         reason: z.string().optional().describe("申请修改根本原则的理由"),
-        projectRoot: z.string().optional(),
-        conversationId: z.string().optional(),
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
+        const { root, args } = resolveRequest(input);
         const status = getPrincipleAuthStatus(root);
         return okResult({
           ok: true,
@@ -867,17 +1022,15 @@ export function createLedgerMcpServer({
       inputSchema: {
         note: z.string().optional().describe("压缩前补充备注"),
         force: z.boolean().optional().default(false).describe("紧急绕过收尾硬门（默认 false，常规严禁绕过）"),
-        projectRoot: z.string().optional(),
-        conversationId: z.string().optional(),
+        ...projectInput,
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
-        const cid = args.conversationId || process.env.AGY_CONVERSATION_ID || "default";
+        const { root, args } = resolveRequest(input);
         const res = runHighFidelityCompaction({
           projectRoot: root,
-          conversationId: cid,
+          conversationId: args.sessionId,
           source: "manual",
           note: args.note || "",
           force: Boolean(args.force),
@@ -897,16 +1050,15 @@ export function createLedgerMcpServer({
       description: "向使用者呈现四选一检查点（记录台账 / 记录并压缩 / 记录并交接 / 跳过），支持内联工作台交互。",
       inputSchema: {
         summary: z.string().optional(),
-        projectRoot: z.string().optional(),
-        conversationId: z.string().optional(),
+        ...projectInput,
       },
       _meta: {
         ui: { resourceUri: WORKBENCH_APP_URI },
       },
     },
-    async (args) => {
+    async (input) => {
       try {
-        const root = resolveTargetRoot(args);
+        const { root, args } = resolveRequest(input);
         const status = getProjectStatus(root, args.conversationId);
         return okResult({
           ok: true,
@@ -1202,4 +1354,3 @@ export function createLedgerMcpServer({
 
   return server;
 }
-

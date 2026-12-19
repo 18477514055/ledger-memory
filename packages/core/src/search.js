@@ -11,6 +11,7 @@ import { readTextSafe } from "./utils.js";
 import { stripFingerprints } from "./fingerprint.js";
 import { readManifest, resolveProjectPaths } from "./project.js";
 import { listCards } from "./cards.js";
+import { v5StatusSpecOf } from "./v5-protocol.js";
 import { listExtensions } from "./extensions.js";
 
 /** 将查询词拆分为中英文词元 */
@@ -69,6 +70,53 @@ function scoreDocument(title, body, tokens, isDeprecated = false) {
   };
 }
 
+// 旧触发词仍可定位新结论；断链、循环和已废弃终点都不能把旧内容带回常规搜索。
+function currentCard(source, byKey) {
+  let card = source;
+  for (let i = 0; i < 5 && card?.v5.status === "superseded"; i++) {
+    card = byKey.get(card.v5.replacedBy);
+  }
+  return card?.isRetired ? undefined : card;
+}
+
+function searchCards(projectRoot, kind, tokens, includeRetired) {
+  const cards = listCards(projectRoot, kind, { includeRetired: true });
+  const byKey = new Map(cards.map((c) => [c.key, c]));
+  const results = new Map();
+  for (const source of cards) {
+    const card = includeRetired ? source : currentCard(source, byKey);
+    if (!card) continue;
+    const scored = scoreDocument(`${source.key} ${source.title}`, source.rawClean, tokens, source.isDeprecated);
+    if (!scored) continue;
+    const header = card.v5;
+    const spec = v5StatusSpecOf(header.status);
+    const redirected = source !== card;
+    if (redirected) scored.snippet = (header.summary || card.title).slice(0, 140);
+    if (header.isV5 && spec.weightMultiplier > 0) {
+      scored.score = Number((scored.score * spec.weightMultiplier).toFixed(2));
+    }
+    const warning = spec.inWarningPool || header.status === "unverified";
+    if (warning) scored.snippet = `⚠️${header.statusLabel}：${scored.snippet}`;
+    const previous = results.get(card.key);
+    const hit = {
+      ref: `${kind}:${card.key}`, kind, key: card.key, title: card.title,
+      isDeprecated: card.isDeprecated, v5Status: header.status, statusLabel: header.statusLabel,
+      ...(header.replacedBy ? { replacedBy: header.replacedBy } : {}),
+      ...(warning ? { warning: header.statusLabel } : {}),
+      ...scored,
+    };
+    // 同一现行卡只占一条；优先展示直接命中的原文，保留旧编号供追溯。
+    const result = !previous || !redirected ? hit : previous;
+    if (previous) {
+      result.score = Math.max(previous.score, scored.score);
+      result.matchedTerms = [...new Set([...previous.matchedTerms, ...scored.matchedTerms])];
+    }
+    if (redirected || previous?.redirectedFrom) result.redirectedFrom = previous?.redirectedFrom || source.key;
+    results.set(card.key, result);
+  }
+  return [...results.values()];
+}
+
 /** 递归收集目录下的 .md 文件 */
 function collectMarkdownFiles(dir, maxFiles = 200) {
   const out = [];
@@ -95,13 +143,15 @@ function collectMarkdownFiles(dir, maxFiles = 200) {
 /**
  * 全记忆面搜索
  * @param {string} projectRoot
- * @param {{ query: string, scopes?: string[], page?: number, pageSize?: number }} opts
+ * @param {{ query: string, scopes?: string[], page?: number, pageSize?: number, limit?: number, includeRetired?: boolean }} opts
  */
 export function searchMemory(projectRoot, {
   query = "",
   scopes = ["active", "journal", "decisions", "goals", "lessons", "principles", "archive", "stash", "extensions"],
   page = 1,
-  pageSize = 20,
+  limit,
+  pageSize = limit ?? 20,
+  includeRetired = false,
 } = {}) {
   const manifest = readManifest(projectRoot);
   if (!manifest) return { ok: false, error: "项目尚未初始化台账。", items: [], total: 0 };
@@ -140,19 +190,7 @@ export function searchMemory(projectRoot, {
   // 2. 卡片型核心记忆（decisions / goals / lessons）
   for (const kind of ["decisions", "goals", "lessons"]) {
     if (!scopeSet.has(kind)) continue;
-    for (const card of listCards(projectRoot, kind)) {
-      const scored = scoreDocument(`${card.key} ${card.title}`, card.rawClean, tokens, card.isDeprecated);
-      if (scored) {
-        hits.push({
-          ref: `${kind}:${card.key}`,
-          kind,
-          key: card.key,
-          title: card.title,
-          isDeprecated: card.isDeprecated,
-          ...scored,
-        });
-      }
-    }
+    hits.push(...searchCards(projectRoot, kind, tokens, includeRetired));
   }
 
   // 3. 归档与分流碎片（archive / stash）
