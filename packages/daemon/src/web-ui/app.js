@@ -25,6 +25,10 @@
     platformSettingSpecs: [],
     settingsPage: "exclusive",
     auditData: null,
+    mapOverview: null,
+    mapSelectedThreadId: "",
+    mapExpandState: null,
+    opinions: [],
   };
 
   const $ = (id) => document.getElementById(id);
@@ -66,6 +70,7 @@
     document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
     if (tabName === "audit") loadAuditStream();
+    if (tabName === "map") loadMemoryMapTab();
     if (tabName === "ecosystem") renderEcosystemTab();
     if (tabName === "settings") loadPlatformSettingsView(state.settingsPlatform);
   }
@@ -126,6 +131,7 @@
       renderEcosystemTab();
       await Promise.all([
         loadBoardItems(),
+        loadMemoryMapTab(),
         loadHistoryView(),
         loadPrinciples(),
         loadAuditStream(),
@@ -775,7 +781,154 @@
   $("projectSelect").onchange = async (e) => {
     state.currentProject = e.target.value;
     renderProjectPicker();
-    await Promise.all([loadBoardItems(), loadHistoryView(), loadPrinciples()]);
+    await Promise.all([loadBoardItems(), loadMemoryMapTab(), loadHistoryView(), loadPrinciples()]);
+  };
+
+  async function loadMemoryMapTab() {
+    if (!state.currentProject) return;
+    try {
+      const q = `projectRoot=${encodeURIComponent(state.currentProject)}`;
+      const [ov, ops] = await Promise.all([api(`/api/map/overview?${q}`), api(`/api/opinions?${q}&status=all`)]);
+      state.mapOverview = ov;
+      state.opinions = ops.opinions || [];
+      if (!state.mapSelectedThreadId && ov.threads?.length) state.mapSelectedThreadId = ov.threads[0].id;
+      renderMemoryMapTab();
+    } catch (e) {
+      if ($("mapSummaryGrid")) $("mapSummaryGrid").innerHTML = `<div class="muted">暂无法加载大记忆地图：${esc(e.message)}</div>`;
+    }
+  }
+
+  function renderMemoryMapTab() {
+    const ov = state.mapOverview;
+    if (!ov || !$("mapSummaryGrid")) return;
+    $("mapSummaryGrid").innerHTML = `
+      <div class="stat-card"><div class="stat-label">卡片总数</div><div class="stat-value">${esc(ov.counts?.cards || 0)}</div></div>
+      <div class="stat-card"><div class="stat-label">问题演变主线</div><div class="stat-value">${esc(ov.counts?.threads || 0)}</div></div>
+      <div class="stat-card"><div class="stat-label">已发现/证实关系</div><div class="stat-value">${esc(ov.counts?.relations || 0)}</div></div>
+      <div class="stat-card"><div class="stat-label">待处理意见暂存</div><div class="stat-value">${esc(ov.counts?.openOpinions || 0)} / ${esc(ov.counts?.totalOpinions || 0)}</div></div>
+    `;
+    const activeEl = $("mapActiveWorkList");
+    activeEl.innerHTML = (ov.activeWork || []).length
+      ? ov.activeWork.map((w) => `<div class="item-row"><strong>[${esc(w.status)}]</strong> ${esc(w.cardKey ? w.cardKey + " " : "")}${esc(w.title)}</div>`).join("")
+      : `<div class="muted">暂无推进中事项</div>`;
+
+    const thEl = $("mapThreadList");
+    thEl.innerHTML = "";
+    for (const t of ov.threads || []) {
+      const btn = document.createElement("button");
+      btn.className = `item-row ${t.id === state.mapSelectedThreadId ? "active" : ""}`;
+      btn.textContent = `${t.title} (${(t.items || []).length})`;
+      btn.onclick = () => { state.mapSelectedThreadId = t.id; renderMemoryMapTab(); };
+      thEl.appendChild(btn);
+    }
+
+    const curThread = (ov.threads || []).find((x) => x.id === state.mapSelectedThreadId);
+    $("mapThreadDetailTitle").textContent = curThread ? `主线沿革：${curThread.title}` : "选择左侧问题主线查看沿革与关系";
+    const bodyEl = $("mapThreadDetailBody");
+    bodyEl.innerHTML = "";
+    if (curThread) {
+      for (const it of curThread.items || []) {
+        const div = document.createElement("div");
+        div.className = "item-row";
+        div.innerHTML = `<span>${esc(it.cardKey ? it.cardKey + " · " : "")}${esc(it.title || it.ref)}</span>`;
+        const b = document.createElement("button");
+        b.className = "btn";
+        b.textContent = "展开原文";
+        b.onclick = () => expandConsoleMapFile(it.ref, 1, 60);
+        div.appendChild(b);
+        bodyEl.appendChild(div);
+      }
+      for (const r of curThread.relations || []) {
+        const p = document.createElement("div");
+        p.className = "muted";
+        p.textContent = `· ${r.fromCard || r.fromRef} —[${r.kind}/${r.source}]→ ${r.toCard || r.toRef}：${r.scopeNote || r.evidenceSnippet || ""}`;
+        bodyEl.appendChild(p);
+      }
+    }
+
+    const opEl = $("mapOpinionList");
+    opEl.innerHTML = "";
+    if (!state.opinions.length) {
+      opEl.innerHTML = `<div class="muted">当前项目暂无暂存意见。</div>`;
+    } else {
+      for (const o of state.opinions.slice().reverse()) {
+        const row = document.createElement("div");
+        row.className = "surface-block";
+        row.innerHTML = `<div><strong>[${esc(o.status)}] ${esc(o.targetCard || o.targetRef || "项目整体")}</strong> <span class="muted">${esc(o.createdAt)} · 来源 ${esc(o.sourceSurface)}</span></div><div style="margin:6px 0;">${esc(o.text)}</div>`;
+        const act = document.createElement("div");
+        act.className = "btn-group";
+        if (o.status === "open") {
+          const bDis = document.createElement("button");
+          bDis.className = "btn";
+          bDis.textContent = "标记忽略";
+          bDis.onclick = async () => {
+            await api("/api/opinions", { method: "POST", body: { projectRoot: state.currentProject, op: "dismiss", id: o.id } });
+            loadMemoryMapTab();
+          };
+          act.appendChild(bDis);
+        }
+        const bDel = document.createElement("button");
+        bDel.className = "btn";
+        bDel.textContent = "删除";
+        bDel.onclick = async () => {
+          await api("/api/opinions", { method: "POST", body: { projectRoot: state.currentProject, op: "delete", id: o.id } });
+          loadMemoryMapTab();
+        };
+        act.appendChild(bDel);
+        row.appendChild(act);
+        opEl.appendChild(row);
+      }
+    }
+  }
+
+  async function expandConsoleMapFile(ref, startLine, endLine) {
+    if (!state.currentProject || !ref) return;
+    try {
+      const r = await api(`/api/map/expand?projectRoot=${encodeURIComponent(state.currentProject)}&ref=${encodeURIComponent(ref)}&startLine=${startLine}&endLine=${endLine}`);
+      state.mapExpandState = r;
+      $("mapExpandPre").textContent = r.text || r.reason || "";
+      $("btnMapExpandPrev").disabled = !r.prevPage;
+      $("btnMapExpandNext").disabled = !r.nextPage;
+      $("mapExpandBox").classList.remove("hidden");
+    } catch (e) {
+      showToast(`展开原文失败: ${e.message}`, true);
+    }
+  }
+
+  if ($("btnRefreshMap")) $("btnRefreshMap").onclick = loadMemoryMapTab;
+  if ($("btnMapExpandClose")) $("btnMapExpandClose").onclick = () => $("mapExpandBox").classList.add("hidden");
+  if ($("btnMapExpandPrev")) $("btnMapExpandPrev").onclick = () => {
+    const p = state.mapExpandState?.prevPage;
+    if (p) expandConsoleMapFile(p.ref, p.startLine, p.endLine);
+  };
+  if ($("btnMapExpandNext")) $("btnMapExpandNext").onclick = () => {
+    const p = state.mapExpandState?.nextPage;
+    if (p) expandConsoleMapFile(p.ref, p.startLine, p.endLine);
+  };
+  if ($("btnSubmitOpinion")) $("btnSubmitOpinion").onclick = async () => {
+    if (!state.currentProject) return showToast("请先选择顶部项目", true);
+    const text = $("opinionTextInput").value.trim();
+    if (!text) return showToast("意见内容不能为空", true);
+    try {
+      await api("/api/opinions", {
+        method: "POST",
+        body: {
+          projectRoot: state.currentProject,
+          op: "add",
+          text,
+          targetCard: $("opinionTargetCardInput").value.trim() || null,
+          targetRef: $("opinionTargetRefInput").value.trim() || null,
+          sourceSurface: "ledger-core-console",
+        },
+      });
+      $("opinionTextInput").value = "";
+      $("opinionTargetCardInput").value = "";
+      $("opinionTargetRefInput").value = "";
+      showToast("意见已暂存（与 DSH 插件页共用同一项目存储）");
+      loadMemoryMapTab();
+    } catch (e) {
+      showToast(`提交失败: ${e.message}`, true);
+    }
   };
 
   $("btnAdoptAll").onclick = async () => {

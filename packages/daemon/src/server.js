@@ -56,6 +56,12 @@ import {
   savePanelSettings,
   savePlatformSettings,
   writeJsonAtomic,
+  getProjectMemoryMapOverview,
+  expandProjectMapFile,
+  queryProjectMapAudit,
+  listProjectOpinions,
+  addProjectOpinion,
+  updateProjectOpinion,
 } from "@ledger-memory/core";
 import { createLedgerMcpServer } from "./mcp-factory.js";
 import { dispatchUnifiedHook } from "./hook-engine.js";
@@ -456,6 +462,50 @@ export async function startDaemon(options = {}) {
             dryRun: body.dryRun !== false,
           })
         );
+      }
+
+      // ── 8b. 单项目大记忆地图与共用意见暂存 (/api/map/*, /api/opinions/*) ────
+      if (method === "GET" && pathname === "/api/map/overview") {
+        const projectRoot = urlObj.searchParams.get("projectRoot");
+        return sendJson(res, 200, getProjectMemoryMapOverview(projectRoot));
+      }
+
+      if (method === "GET" && pathname === "/api/map/expand") {
+        const projectRoot = urlObj.searchParams.get("projectRoot");
+        const ref = urlObj.searchParams.get("ref") || "";
+        const startLine = Number(urlObj.searchParams.get("startLine")) || 1;
+        const endLine = Number(urlObj.searchParams.get("endLine")) || startLine + 59;
+        return sendJson(res, 200, expandProjectMapFile(projectRoot, { ref, startLine, endLine }));
+      }
+
+      if (method === "GET" && pathname === "/api/map/audit") {
+        const projectRoot = urlObj.searchParams.get("projectRoot");
+        const limit = Number(urlObj.searchParams.get("limit")) || 40;
+        return sendJson(res, 200, queryProjectMapAudit(projectRoot, { limit }));
+      }
+
+      if (method === "POST" && pathname === "/api/map/annotate") {
+        return sendJson(res, 403, {
+          ok: false,
+          error: "大记忆地图严禁直接批注（M56）。请使用项目级意见暂存入口（/api/opinions）。",
+        });
+      }
+
+      if (method === "GET" && pathname === "/api/opinions") {
+        const projectRoot = urlObj.searchParams.get("projectRoot");
+        const status = urlObj.searchParams.get("status") || "all";
+        return sendJson(res, 200, listProjectOpinions(projectRoot, { status }));
+      }
+
+      if (method === "POST" && pathname === "/api/opinions") {
+        const body = await readJsonBody(req);
+        const op = String(body.op || "add");
+        if (op === "add") {
+          const out = addProjectOpinion(body.projectRoot, { ...body, sourceSurface: body.sourceSurface || "ledger-core-console" });
+          return sendJson(res, out.ok ? 200 : 400, out);
+        }
+        const out = updateProjectOpinion(body.projectRoot, { id: body.id, op, userReply: body.userReply });
+        return sendJson(res, out.ok ? 200 : 400, out);
       }
 
       // ── 9. 原则审批物理隔离接口 (/api/principles/*) ─────────────────────

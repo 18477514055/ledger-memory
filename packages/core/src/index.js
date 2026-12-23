@@ -29,3 +29,4 @@ export * from "./v5-cooling.js";
 export * from "./v5-state.js";
 export * from "./v5-bridge.js";
 export * from "./hook-lifecycle.js";
+export * from "./memory-map.js";

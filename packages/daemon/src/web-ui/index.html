@@ -31,6 +31,9 @@
         <button class="nav-item" data-tab="board">
           <span class="nav-icon">▤</span><span>全局项目台账看板</span>
         </button>
+        <button class="nav-item" data-tab="map">
+          <span class="nav-icon">◎</span><span>大记忆地图与意见暂存</span>
+        </button>
         <button class="nav-item" data-tab="history">
           <span class="nav-icon">◷</span><span>只读回溯与原则防线</span>
         </button>
@@ -125,6 +128,58 @@
             </div>
             <textarea id="editorTextarea" class="code-editor" placeholder="内容加载区..."></textarea>
             <pre id="previewBox" class="mono-box hidden"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2b. 单项目大记忆地图与共用意见暂存（M52–M70） -->
+      <section class="tab-panel" id="tab-map">
+        <div class="section-head">
+          <div>
+            <h2>单项目大记忆地图与意见暂存</h2>
+            <p class="muted">与插件页同等视图，按顶部项目切换器切换已登记项目；地图只读严禁批注（M56），意见暂存与 DSH 看板读写同一份项目文件（M66）。</p>
+          </div>
+          <div class="btn-group">
+            <button class="btn" id="btnRefreshMap">刷新地图与意见</button>
+          </div>
+        </div>
+        <div class="metrics-strip" id="mapSummaryGrid"></div>
+
+        <div class="board-layout">
+          <div class="pane pane-left">
+            <h3>正在做什么（M53）</h3>
+            <div class="item-list" id="mapActiveWorkList"></div>
+            <h3 style="margin-top:12px;">问题演变主线</h3>
+            <div class="item-list" id="mapThreadList"></div>
+          </div>
+
+          <div class="pane pane-right">
+            <div class="surface-block">
+              <h3 id="mapThreadDetailTitle">选择左侧问题主线查看沿革与关系</h3>
+              <div id="mapThreadDetailBody" class="stack-list"></div>
+              <div id="mapExpandBox" class="hidden" style="margin-top:10px;">
+                <div class="btn-group" style="margin-bottom:6px;">
+                  <button class="btn" id="btnMapExpandPrev">向前翻页</button>
+                  <button class="btn" id="btnMapExpandNext">向后翻页</button>
+                  <button class="btn" id="btnMapExpandClose">关闭原文</button>
+                </div>
+                <pre id="mapExpandPre" class="mono-box"></pre>
+              </div>
+            </div>
+
+            <div class="surface-block" style="margin-top:12px;">
+              <h3>项目级共用意见暂存（M57 / M63 / M66 / M69）</h3>
+              <p class="muted">只选项目即可提交，具体对象与会话都可留空。用户未主动问起前，模型可以看到但不主动发问或擅自改记忆。</p>
+              <div class="toolbar-row" style="margin-top:8px;">
+                <input type="text" id="opinionTargetCardInput" class="fluent-input" placeholder="可选：关联卡号（如 D314，可空）" />
+                <input type="text" id="opinionTargetRefInput" class="fluent-input" placeholder="可选：关联文件相对路径（可空）" />
+              </div>
+              <textarea id="opinionTextInput" class="code-editor" style="min-height:84px;margin-top:8px;" placeholder="写下你的不同意见（任何针对归类、卡片或整体的异议）..."></textarea>
+              <div class="btn-group" style="margin-top:8px;">
+                <button class="btn btn-primary" id="btnSubmitOpinion">暂存到本项目</button>
+              </div>
+              <div id="mapOpinionList" class="stack-list" style="margin-top:12px;"></div>
+            </div>
           </div>
         </div>
       </section>
