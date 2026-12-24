@@ -19,6 +19,7 @@ import {
   SETTING_SPECS,
   V5_CONFIDENCE_LIST,
   V5_STATUS_LIST,
+  annotateCardReadWithMap,
   appendJournalEntry,
   archiveActiveEntries,
   boardActivityLogs,
@@ -64,6 +65,8 @@ import {
   resolveProjectRoot,
   resolveRealSafe,
   runHighFidelityCompaction,
+  runLedgerMapTool,
+  runLedgerOpinionsTool,
   runV5Tool,
   saveOrPreviewMemoryItem,
   savePanelSettings,
@@ -84,7 +87,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const WORKBENCH_APP_URI = "ui://ledger/workbench.html";
 
-/** 23 个标准模型工具清单（供离线自检口径对账） */
+/** 25 个标准模型工具清单（对齐 DSH 1.10.0 Phase 1–3，供离线自检口径对账） */
 export const MODEL_TOOL_NAMES = [
   "ledger_status",
   "ledger_read",
@@ -109,6 +112,8 @@ export const MODEL_TOOL_NAMES = [
   "ledger_principles_access",
   "ledger_compact",
   "ledger_checkpoint",
+  "ledger_map",
+  "ledger_opinions",
 ];
 
 function okResult(data, textSummary = null) {
@@ -348,7 +353,7 @@ export function createLedgerMcpServer({
         if (args.entry) {
           const card = readCard(root, target, args.entry);
           if (!card) return errResult(`未找到卡片 ${target}/${args.entry}`);
-          return okResult({ ok: true, card });
+          return okResult(annotateCardReadWithMap(root, target, args.entry, { ok: true, card }));
         }
         const cards = listCards(root, target, args).map((c) => ({
           key: c.key,
@@ -375,7 +380,7 @@ export function createLedgerMcpServer({
       description: "活跃台账支持 ifRevision，卡片支持 ifMatch 与 preview。决策卡可传 v5 设置 11 态抬头、触发词与替代关系。流水只追加，原则须先授权。成功写入可带 hotState 刷新本会话的 STATE.md。",
       inputSchema: {
         target: z.enum(["active", "ledger", "journal", "decisions", "goals", "lessons", "principles"]).default("active"),
-        mode: z.enum(["append", "replace"]).default("append"),
+        mode: z.enum(["append", "replace"]).optional().describe("写入模式（常规写入默认 append；使用 workItem 时勿传）"),
         entry: z.string().optional().describe("卡片编号（target 为卡片类时使用，如 D1）"),
         title: z.string().optional(),
         fields: z.record(z.string(), z.any()).optional(),
@@ -387,6 +392,12 @@ export function createLedgerMcpServer({
         preview: z.boolean().optional().describe("仅生成协议格式预览，不落盘"),
         v5: z.object(headerFields).strict().optional().describe("仅 target=decisions：V5 决策卡抬头"),
         hotState: hotStateSchema,
+        workItem: z.record(z.string(), z.any()).optional().describe("仅 target=active：Phase 1 稳定事项完整快照（id/goal/progress/gap/next/evidence/status，可选 process/reason/conditions/decisionId/dependencies/receipt/cancelledByUser/pinned）"),
+        workAction: z.enum(["list", "read", "merge", "restore", "maintain"]).optional().describe("仅 target=active：查看/合并/恢复/维护稳定事项待处理区与历史版本"),
+        workRef: z.string().optional().describe("workAction=read/merge/restore 时的事项版本引用"),
+        activeHash: z.string().optional().describe("人工合并事项时，read 返回的当前活跃台账哈希"),
+        newActive: z.string().optional().describe("人工合并事项时审阅后的完整活跃台账正文"),
+        cursor: z.number().int().min(0).optional().describe("workAction=list/read 时的分页偏移"),
         ...projectInput,
       },
     },
@@ -400,7 +411,7 @@ export function createLedgerMcpServer({
         let res = runV5Tool("ledger_write", args, context);
         if (res === undefined && target === "active") {
           res = writeActiveLedger(root, {
-            mode: args.mode,
+            mode: args.mode || "append",
             content: args.content ?? args.body ?? "",
             summary: args.summary || "更新台账",
             ifRevision: args.ifRevision,
@@ -913,6 +924,9 @@ export function createLedgerMcpServer({
         scopes: z.array(z.string()).optional(),
         page: z.number().optional().default(1),
         pageSize: z.number().optional().default(20),
+        unified: z.boolean().optional().describe("是否启用 Phase 2 统一 13 面检索（含覆盖率与精确行号）"),
+        evidence: z.boolean().optional().describe("是否附带跨面证据组合与冲突提示"),
+        external: z.boolean().optional().describe("是否在统一检索中纳入项目源码与文档范围"),
         ...projectInput,
       },
     },
@@ -1072,6 +1086,114 @@ export function createLedgerMcpServer({
           ],
           status,
         });
+      } catch (e) {
+        return errResult(e.message);
+      }
+    }
+  );
+
+  // 24. ledger_map（Phase 3 大记忆地图）
+  server.registerTool(
+    "ledger_map",
+    {
+      title: "大记忆地图导航、沿革查询、原文翻页与整理事务",
+      description:
+        "大记忆地图（Big Memory Map）：全记忆面导航与覆盖率（overview）、多维/历史日期/当前态检索（query）、连续原文前后翻页（expand）、逐字出现频次（occurrences）、双日期对比（diff）、主线与关系登记（relate）、自由笔记登记（register_note）、评估/分批整理/合并/撤销与离线总图（curate）、跨目录同源冲突处理（origin）、非递归审计回查（audit）。只管记忆，不替使用者定工作流。",
+      inputSchema: {
+        op: z.enum(["overview", "query", "expand", "occurrences", "diff", "relate", "register_note", "curate", "origin", "audit"]),
+        query: z.string().optional().describe("检索词、卡号、对象/别称或逐字引用"),
+        scopes: z.array(z.string()).optional().describe("可选范围过滤"),
+        status: z.string().optional().describe("可选卡片状态过滤"),
+        asOf: z.string().optional().describe("YYYY-MM-DD 历史视角日期"),
+        fromDate: z.string().optional().describe("op=diff 起始日期 YYYY-MM-DD"),
+        toDate: z.string().optional().describe("op=diff 结束日期 YYYY-MM-DD"),
+        threadId: z.string().optional().describe("可选主线 ID 过滤"),
+        purpose: z.enum(["current", "history"]).optional().describe("已合并旧编号的查询意图"),
+        excludeRefs: z.array(z.string()).optional().describe("仅本轮排除的引用路径"),
+        limit: z.number().optional().describe("返回条数上限"),
+        expandAll: z.boolean().optional().describe("op=occurrences 时是否展开全部时间线命中"),
+        address: z.string().optional().describe("op=expand 事件地址 ev:<scope>:<ref>@<ver>#L<start>-L<end>"),
+        scope: z.string().optional().describe("op=expand 时的范围"),
+        ref: z.string().optional().describe("op=expand 或 op=audit 时的相对文件路径"),
+        version: z.string().optional().describe("op=expand 时的期望版本前缀"),
+        line: z.number().optional().describe("op=expand 时的中心行号"),
+        startLine: z.number().optional().describe("显式起始行号"),
+        endLine: z.number().optional().describe("显式结束行号"),
+        beforeLines: z.number().optional().describe("向前扩展行数"),
+        afterLines: z.number().optional().describe("向后扩展行数"),
+        relation: z.record(z.string(), z.any()).optional().describe("op=relate 时的关系对象"),
+        thread: z.record(z.string(), z.any()).optional().describe("op=relate 时的主线对象"),
+        relPath: z.string().optional().describe("op=register_note 时的相对路径"),
+        title: z.string().optional().describe("op=register_note 时的标题"),
+        management: z.enum(["readonly", "managed", "extract"]).optional().describe("自由笔记托管模式"),
+        outsideMemory: z.boolean().optional().describe("自由笔记是否位于记忆目录外"),
+        note: z.string().optional().describe("简短说明或审计备注"),
+        curateAction: z.enum(["plan", "batch", "undo_batch", "merge", "undo_merge", "render_offline"]).optional().describe("op=curate 子动作"),
+        batchSize: z.number().optional().describe("整理批大小"),
+        dryRun: z.boolean().optional().describe("仅预览整理，不写文件"),
+        keys: z.array(z.string()).optional().describe("指定整理的卡片编号"),
+        reviews: z.array(z.object({
+          key: z.string(),
+          version: z.string(),
+          summary: z.string(),
+        }).strict()).optional().describe("curateAction=batch 时的语义核实记录"),
+        allowHighImpact: z.boolean().optional().describe("确认高影响范围整理"),
+        batchId: z.string().optional().describe("undo_batch 时的批次 ID"),
+        canonicalKey: z.string().optional().describe("merge 时的目标主卡号"),
+        mergeKeys: z.array(z.string()).optional().describe("merge 时的被合并卡号列表"),
+        sources: z.array(z.record(z.string(), z.any())).optional().describe("merge 时的来源角色说明"),
+        mergeId: z.string().optional().describe("undo_merge 时的合并 ID"),
+        reason: z.string().optional().describe("合并/撤销/同源冲突解决理由"),
+        originMode: z.enum(["branch", "independent_copy", "moved"]).optional().describe("op=origin 处理方式"),
+        auditAction: z.enum(["query", "record_outcome"]).optional().describe("op=audit 子动作"),
+        auditId: z.string().optional().describe("record_outcome 时的目标审计 ID"),
+        continuationOk: z.boolean().optional().describe("模型实际接续是否成功"),
+        adoption: z.enum(["unknown", "fetched", "cited", "verified"]).optional().describe("观察到的采用证据"),
+        stage: z.string().optional().describe("审计阶段过滤或更新"),
+        onlyDeliveryMismatch: z.boolean().optional().describe("仅筛选送达与接续不一致的审计记录"),
+        ...projectInput,
+      },
+    },
+    async (input) => {
+      try {
+        const { root, args } = resolveRequest(input);
+        const res = runLedgerMapTool(root, args, { sessionId: args.conversationId });
+        return res?.ok === false ? errResult(res.reason || res.error || "ledger_map 执行失败", res) : okResult(res);
+      } catch (e) {
+        return errResult(e.message);
+      }
+    }
+  );
+
+  // 25. ledger_opinions（Phase 3 项目共用意见暂存）
+  server.registerTool(
+    "ledger_opinions",
+    {
+      title: "项目级共用意见暂存（仅在用户询问或点名处理时使用）",
+      description:
+        "读写插件页与记忆枢纽控制台共用的项目级意见暂存（list/add/resolve/dismiss/delete）。遵循 M63/M67：用户未主动询问或点名处理前，不得主动发问或擅自改写记忆。",
+      inputSchema: {
+        op: z.enum(["list", "add", "resolve", "dismiss", "delete"]),
+        status: z.enum(["all", "open", "resolved", "dismissed"]).optional().describe("op=list 过滤状态"),
+        id: z.string().optional().describe("意见 ID（resolve/dismiss/delete）"),
+        text: z.string().optional().describe("意见正文（add）"),
+        targetRef: z.string().optional().describe("可选目标文件相对路径"),
+        targetCard: z.string().optional().describe("可选目标卡号（如 D314）"),
+        selectedText: z.string().optional().describe("可选摘录片段"),
+        page: z.string().optional().describe("可选来源页面"),
+        returnLocation: z.string().optional().describe("可选返回定位"),
+        sourceSurface: z.string().optional().describe("来源界面标识"),
+        userReply: z.string().optional().describe("用户明确答复（resolve）"),
+        actionTaken: z.string().optional().describe("用户确认后的处理摘要"),
+        appliedTargets: z.array(z.string()).optional().describe("已修改的相对路径列表"),
+        ...projectInput,
+      },
+    },
+    async (input) => {
+      try {
+        const { root, args } = resolveRequest(input);
+        const res = runLedgerOpinionsTool(root, args, { sessionId: args.conversationId });
+        return res?.ok === false ? errResult(res.reason || res.error || "ledger_opinions 执行失败", res) : okResult(res);
       } catch (e) {
         return errResult(e.message);
       }

@@ -46,10 +46,10 @@ function rawHttpReq(port, { method = "GET", reqPath = "/", headers = {}, body = 
 }
 
 try {
-  // 1. P0-1 定制：Codex 纯终端裁剪 17 个 UI 工具，保留全部 23 个模型工具（含双轨原则入口）
+  // 1. P0-1 定制：Codex/OpenCode 纯终端裁剪 UI 工具，保留全部 25 个模型工具（含大记忆地图、意见暂存与双轨原则入口）
   const cliMcp = createLedgerMcpServer({ includeAppTools: false });
   const cliTools = Object.keys(cliMcp._registeredTools || {});
-  assert.equal(cliTools.length, 23, `纯终端 MCP 应严格注册 23 工具，实际 ${cliTools.length}`);
+  assert.equal(cliTools.length, 25, `纯终端 MCP 应严格注册 25 工具，实际 ${cliTools.length}`);
   assert.deepEqual([...cliTools].sort(), [...MODEL_TOOL_NAMES].sort());
   assert.ok(!cliTools.includes("app_principles_decide"), "纯终端 MCP 不应暴露 app_principles_decide");
   assert.ok(cliTools.includes("ledger_principles_access"), "必须保留 ledger_principles_access 授权申请入口");

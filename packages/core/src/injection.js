@@ -61,6 +61,10 @@ import {
   renderPostCompactionFourQuestions,
   renderTailFocusSection,
 } from "./tail-focus.js";
+import {
+  renderOpeningMapNoteForProject,
+  renderPostCompactMapNoteForProject,
+} from "./memory-map.js";
 
 function sessionStatePath(conversationId) {
   const safeId = String(conversationId || "default").replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -546,10 +550,12 @@ export function assemblePostCompactionContext({
   const capsule = settings?.highFidelityCompact && optional(() => renderCapsuleText(
     conversationId, settings, { nowMs, cycleCutoffMs: cycle.lastCompactCycleAt || 0 }
   ));
+  const mapPostNote = optional(() => renderPostCompactMapNoteForProject(projectRoot)?.text, "");
+  const combinedExtraZoneB = [mapPostNote, extraZoneBSection].filter(Boolean).join("\n\n");
   const zoneBText = packSections([
     [staleAlertSection, 5], [views.state, 20], [active, 24], [capsule, 15],
     [views.map, 13], [views.goals, 8], [shadowedText, 8], [recentWork, 6],
-    [views.directory, 5], [extraZoneBSection, 6],
+    [views.directory, 5], [combinedExtraZoneB, 6],
   ], remaining);
   const merged = clip([zoneAText, zoneBText, footerText].filter(Boolean).join("\n\n"), totalBudget);
 
@@ -621,6 +627,8 @@ export function buildSessionStartInjection({ conversationId, cwd, workspacePaths
     const surfaceMap = optional(() => renderSurfaceMap(resolved.projectRoot, { limit: 8 }));
     if (surfaceMap) sections.push(surfaceMap);
   }
+  const mapOpening = optional(() => renderOpeningMapNoteForProject(resolved.projectRoot)?.text, "");
+  if (mapOpening) sections.push(mapOpening);
   const handoff = getLatestHandoff(resolved.projectRoot);
   if (handoff) {
     sections.push(`### 最新交接单指针\n- 文件：\`${handoff.relPath}\`（如需全文请用 \`ledger_read\`）`);

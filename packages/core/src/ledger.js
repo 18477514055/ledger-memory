@@ -255,6 +255,7 @@ function writeActiveLocked(projectRoot, {
   ifMatch = null,
   conversationId = "unknown",
   preview = false,
+  onBeforeWrite = null,
 } = {}) {
   const manifest = readManifest(projectRoot);
   if (!manifest) throw new Error("项目尚未初始化台账。");
@@ -336,6 +337,7 @@ function writeActiveLocked(projectRoot, {
 
   const backup = backupBeforeWrite(paths.memoryRoot, paths.activePath, "active");
   if (!backup.ok) return { ok: false, error: backup.error };
+  if (typeof onBeforeWrite === "function") onBeforeWrite(finalRaw);
   writeFileAtomic(paths.activePath, finalRaw);
   manifest.revision = nextRev;
   manifest.lastWriterConversationId = conversationId;

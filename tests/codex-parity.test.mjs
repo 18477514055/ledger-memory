@@ -167,7 +167,44 @@ try {
   const online=await runCodexHook('SessionStart',{...event,session_id:'bridge'});
   assert.equal(requests,1,'expected live daemon dispatch, not fallback');
   assert.equal(online.hookProtocol,5); assert.match(online.injectText,/codex-parity-123/);
-  console.log('PASS Codex installers, rollback, ten events, V5 recall + outputTokens, compact, stop, daemon');
+
+  // 25 工具 MCP Stdio 实测：校验工具总数 + 真调 ledger_map / ledger_opinions / workItem
+  const bridgeScript = path.resolve(import.meta.dirname, '../packages/daemon/bin/ledger-stdio-bridge.mjs');
+  const mcpMsgs = [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'codex-parity', version: '1.0.0' } } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'ledger_write', arguments: { projectRoot: cwd, sessionId: 'demo', platform: 'codex', target: 'active', workItem: { id: 'codex-wi-1', goal: 'Codex 25 tools parity', progress: 'Testing workItem', gap: 'None', next: 'Verify map', evidence: 'codex-parity.test.mjs', status: 'active' } } } },
+    { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'ledger_map', arguments: { projectRoot: cwd, sessionId: 'demo', platform: 'codex', op: 'overview' } } },
+    { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'ledger_opinions', arguments: { projectRoot: cwd, sessionId: 'demo', platform: 'codex', op: 'add', text: 'Codex parity opinion', targetCard: 'D42' } } },
+    { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'ledger_opinions', arguments: { projectRoot: cwd, sessionId: 'demo', platform: 'codex', op: 'list', status: 'open' } } },
+  ];
+  const mcpRun = spawnSync(process.execPath, [bridgeScript], {
+    cwd,
+    input: mcpMsgs.map((m) => JSON.stringify(m)).join('\n') + '\n',
+    encoding: 'utf8',
+    timeout: 15000,
+    env: { ...process.env, LEDGER_NO_AUTO_DAEMON: '1', LEDGER_PLATFORM: 'codex' },
+  });
+  assert.equal(mcpRun.status, 0, mcpRun.stderr);
+  const byId = new Map(
+    (mcpRun.stdout || '').split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.id != null).map((r) => [r.id, r])
+  );
+  const toolNames = (byId.get(2)?.result?.tools || []).map((t) => t.name);
+  assert.equal(toolNames.length, 25, `Codex MCP 应暴露 25 个标准模型工具，实际 ${toolNames.length}`);
+  assert.ok(toolNames.includes('ledger_map') && toolNames.includes('ledger_opinions'));
+  assert.ok(!toolNames.includes('app_principles_decide'));
+  const wiRes = byId.get(3)?.result?.structuredContent;
+  assert.equal(wiRes?.ok, true, JSON.stringify(wiRes));
+  const mapRes = byId.get(4)?.result?.structuredContent;
+  assert.equal(mapRes?.ok, true, JSON.stringify(mapRes));
+  const opAddRes = byId.get(5)?.result?.structuredContent;
+  assert.equal(opAddRes?.ok, true, JSON.stringify(opAddRes));
+  const opListRes = byId.get(6)?.result?.structuredContent;
+  assert.equal(opListRes?.ok, true, JSON.stringify(opListRes));
+  assert.ok((opListRes?.items || opListRes?.opinions || []).some((o) => String(o.text || '').includes('Codex parity opinion')));
+
+  console.log('PASS Codex installers, rollback, ten events, 25 MCP tools (map/opinions/workItem), V5 recall + outputTokens, compact, stop, daemon');
 } finally {
   if (daemon) await daemon.stop();
   fs.rmSync(base,{recursive:true,force:true,maxRetries:3});

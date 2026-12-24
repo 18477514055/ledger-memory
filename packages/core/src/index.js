@@ -30,3 +30,7 @@ export * from "./v5-state.js";
 export * from "./v5-bridge.js";
 export * from "./hook-lifecycle.js";
 export * from "./memory-map.js";
+export { workItemSchema, workActions, listOpenWork, renderPendingWork } from "./work-items.js";
+export { evidenceInventory, evidenceFor, searchEvidence, recallAcrossSources } from "./continuity-evidence.js";
+export { CONTINUITY_SCOPES, getContinuityIndex } from "./continuity-index.js";
+export { readRecoveryL1, recoveryScope, RECOVERY_CHECK } from "./recovery-state.js";

@@ -86,7 +86,7 @@ try {
   });
   await mcpClient.connect(httpTransport);
   const toolList = await mcpClient.listTools();
-  assert.ok(toolList.tools.length >= 41, `Streamable HTTP MCP 应暴露 41+ 工具，实际 ${toolList.tools.length}`);
+  assert.ok(toolList.tools.length >= 43, `Streamable HTTP MCP 应暴露 43+ 工具，实际 ${toolList.tools.length}`);
 
   const initRes = await mcpClient.callTool({
     name: "ledger_init",
@@ -155,14 +155,22 @@ try {
   });
   await stdioClient.connect(stdioTransport);
   const stdioTools = await stdioClient.listTools();
-  assert.equal(stdioTools.tools.length, 23, `纯终端 Stdio 桥接器默认应暴露 23 个标准模型工具，实际 ${stdioTools.tools.length}`);
+  assert.equal(stdioTools.tools.length, 25, `纯终端 Stdio 桥接器默认应暴露 25 个标准模型工具，实际 ${stdioTools.tools.length}`);
+  assert.ok(stdioTools.tools.some((t) => t.name === "ledger_map"));
+  assert.ok(stdioTools.tools.some((t) => t.name === "ledger_opinions"));
   assert.ok(!stdioTools.tools.some((t) => t.name === "app_principles_decide"));
   const stRes = await stdioClient.callTool({ name: "ledger_status", arguments: { projectRoot: tmpProj } });
   assert.ok(!stRes.isError);
   assert.equal(stRes.structuredContent.protocolVersion, 4);
+  const mapRes = await stdioClient.callTool({ name: "ledger_map", arguments: { projectRoot: tmpProj, op: "overview" } });
+  assert.ok(!mapRes.isError, `ledger_map overview 失败: ${JSON.stringify(mapRes)}`);
+  assert.equal(mapRes.structuredContent.ok, true);
+  const opRes = await stdioClient.callTool({ name: "ledger_opinions", arguments: { projectRoot: tmpProj, op: "list", status: "all" } });
+  assert.ok(!opRes.isError);
+  assert.equal(opRes.structuredContent.ok, true);
   await stdioClient.close();
 
-  console.log("✅ [PASS] daemon-mcp.test.mjs 全绿通过（自动顺延端口/Bearer+Cookie/Host+Origin防护/Streamable HTTP MCP 41工具/Stdio 23标准工具/Hook API）");
+  console.log("✅ [PASS] daemon-mcp.test.mjs 全绿通过（自动顺延端口/Bearer+Cookie/Host+Origin防护/Streamable HTTP MCP 43工具/Stdio 25标准工具+地图+意见/Hook API）");
 } finally {
   if (daemon) await daemon.stop();
   blocker.close();

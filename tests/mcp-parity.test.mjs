@@ -39,7 +39,7 @@ async function exercise(factory, core, platform, expectedVersion = core.CORE_VER
     assert.equal(client.getServerVersion().version, expectedVersion, "握手版本须来自当前包，不能写死");
     const { tools } = await client.listTools();
     const models = tools.filter(t => t.name.startsWith("ledger_"));
-    assert.equal(models.length, 23);
+    assert.equal(models.length, 25);
     const schema = name => models.find(t => t.name === name).inputSchema.properties;
     for (const tool of models) {
       if (tool.name !== "ledger_lock") assert.ok(schema(tool.name).projectRoot);
@@ -145,7 +145,39 @@ async function exercise(factory, core, platform, expectedVersion = core.CORE_VER
     assert.equal((await call("ledger_status", {})).protocolVersion, 5);
     const rebind = await call("ledger_migrate", { op: "rebind_project", fromProjectId: "0123456789abcdef" });
     assert.equal(rebind.dryRun, true);
-    console.log(`PASS ${platform} v${expectedVersion}: ${models.length} model tools, sessions, hotState, archive, cards, migration`);
+
+    // Phase 1-3: workItem, unified search, Big Memory Map, shared opinions
+    const stBeforeWork = await call("ledger_status", {});
+    const wi = await call("ledger_write", {
+      target: "active",
+      ifRevision: stBeforeWork.revision,
+      workItem: {
+        id: "w-parity-1",
+        goal: "跨端稳定事项联调",
+        progress: "已完成初版",
+        gap: "待全套回归",
+        next: "跑测试",
+        evidence: "mcp-parity.test.mjs",
+        status: "active",
+        dependencies: [],
+      },
+    });
+    assert.equal(wi.ok, true);
+    const mapOv = await call("ledger_map", { op: "overview" });
+    assert.equal(mapOv.ok, true);
+    const mapQ = await call("ledger_map", { op: "query", query: "Decision" });
+    assert.equal(mapQ.ok, true);
+    const mapOff = await call("ledger_map", { op: "curate", curateAction: "render_offline" });
+    assert.equal(mapOff.ok, true);
+    const opAdd = await call("ledger_opinions", { op: "add", text: "检查 D1 适用范围", targetCard: "D1" });
+    assert.equal(opAdd.ok, true);
+    const opList = await call("ledger_opinions", { op: "list", status: "open" });
+    assert.equal(opList.openCount, 1);
+    const unifiedSearch = await call("ledger_search", { query: "Decision", unified: true, evidence: true });
+    assert.equal(unifiedSearch.ok, true);
+    assert.equal(unifiedSearch.unified, true);
+
+    console.log(`PASS ${platform} v${expectedVersion}: ${models.length} model tools, sessions, hotState, archive, cards, migration, workItem, map, opinions`);
     return models;
   } finally {
     delete process.env[env];

@@ -13,6 +13,8 @@ import { readManifest, resolveProjectPaths } from "./project.js";
 import { listCards } from "./cards.js";
 import { v5StatusSpecOf } from "./v5-protocol.js";
 import { listExtensions } from "./extensions.js";
+import { buildCoreProjectInfo } from "./memory-map.js";
+import { evidenceFor, evidenceInventory, searchEvidence } from "./continuity-evidence.js";
 
 /** 将查询词拆分为中英文词元 */
 function tokenizeQuery(query) {
@@ -141,9 +143,44 @@ function collectMarkdownFiles(dir, maxFiles = 200) {
 }
 
 /**
+ * Phase 2 统一 13 面检索与跨面证据组合（同源 DSH continuity-evidence）
+ */
+export function searchUnifiedContinuity(projectRoot, {
+  query = "",
+  scopes,
+  limit = 12,
+  external = false,
+  includeEvidence = false,
+} = {}) {
+  try {
+    const info = buildCoreProjectInfo(projectRoot);
+    const reqScopes = Array.isArray(scopes) && scopes.length ? scopes : undefined;
+    const res = searchEvidence(info, null, {
+      query: String(query || ""),
+      scopes: reqScopes,
+      limit,
+      external: external === true,
+    });
+    let packet = null;
+    if (includeEvidence) {
+      const inv = evidenceInventory(info, null, String(query || ""), reqScopes);
+      packet = evidenceFor(inv, String(query || ""), { limit: Math.min(8, Number(limit) || 6) });
+    }
+    return {
+      ok: true,
+      query,
+      ...res,
+      ...(packet ? { evidencePacket: packet } : {}),
+    };
+  } catch (e) {
+    return { ok: false, error: e?.message || String(e), items: [], total: 0 };
+  }
+}
+
+/**
  * 全记忆面搜索
  * @param {string} projectRoot
- * @param {{ query: string, scopes?: string[], page?: number, pageSize?: number, limit?: number, includeRetired?: boolean }} opts
+ * @param {{ query: string, scopes?: string[], page?: number, pageSize?: number, limit?: number, includeRetired?: boolean, unified?: boolean, evidence?: boolean, external?: boolean }} opts
  */
 export function searchMemory(projectRoot, {
   query = "",
@@ -152,7 +189,46 @@ export function searchMemory(projectRoot, {
   limit,
   pageSize = limit ?? 20,
   includeRetired = false,
+  unified = false,
+  evidence = false,
+  external = false,
 } = {}) {
+  if (unified || evidence || external || (Array.isArray(scopes) && scopes.some((s) => ["logs", "capsules", "handoff", "state", "code", "docs"].includes(s)))) {
+    const u = searchUnifiedContinuity(projectRoot, {
+      query,
+      scopes: Array.isArray(scopes) ? scopes.map((s) => (s === "active" ? "ledger" : s)) : undefined,
+      limit: Math.max(1, Math.min(100, Number(pageSize) || 20)),
+      external: external === true,
+      includeEvidence: evidence === true,
+    });
+    if (u.ok) {
+      const items = (u.items || []).map((it) => ({
+        ref: `${it.scope}:${it.ref}`,
+        kind: it.scope === "ledger" ? "active" : it.scope,
+        key: it.ref,
+        title: it.title || it.ref,
+        score: it.score,
+        matchedTerms: it.hits || [],
+        snippet: it.excerpt || "",
+        version: it.version,
+        startLine: it.startLine,
+        endLine: it.endLine,
+      }));
+      return {
+        ok: true,
+        query,
+        unified: true,
+        total: items.length,
+        page: 1,
+        pageSize: items.length || Number(pageSize) || 20,
+        totalPages: 1,
+        coverage: u.coverage,
+        ...(u.evidencePacket ? { evidence: u.evidencePacket } : {}),
+        note: "分数仅表示字面重合，下结论前请用 ledger_read 或 ledger_map(op:'expand') 读原文。",
+        items,
+      };
+    }
+  }
   const manifest = readManifest(projectRoot);
   if (!manifest) return { ok: false, error: "项目尚未初始化台账。", items: [], total: 0 };
 

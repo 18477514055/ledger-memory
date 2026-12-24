@@ -25,6 +25,8 @@ export const MEMORY_QUERY_TOOLS = new Set([
   "ledger_goals",
   "ledger_lessons",
   "ledger_status",
+  "ledger_map",
+  "ledger_opinions",
 ]);
 
 export const EPILOGUE_TRIGGERS = {

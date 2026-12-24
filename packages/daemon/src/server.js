@@ -58,7 +58,15 @@ import {
   writeJsonAtomic,
   getProjectMemoryMapOverview,
   expandProjectMapFile,
+  queryProjectMemoryMap,
+  diffProjectMemoryMap,
+  collectProjectMapOccurrences,
+  getProjectMapLockOwner,
   queryProjectMapAudit,
+  relateProjectMap,
+  registerProjectFreeNote,
+  curateProjectMemoryMap,
+  resolveProjectMapOrigin,
   listProjectOpinions,
   addProjectOpinion,
   updateProjectOpinion,
@@ -473,9 +481,52 @@ export async function startDaemon(options = {}) {
       if (method === "GET" && pathname === "/api/map/expand") {
         const projectRoot = urlObj.searchParams.get("projectRoot");
         const ref = urlObj.searchParams.get("ref") || "";
+        const address = urlObj.searchParams.get("address") || "";
+        const scope = urlObj.searchParams.get("scope") || "";
+        const version = urlObj.searchParams.get("version") || "";
+        const line = Number(urlObj.searchParams.get("line")) || 0;
         const startLine = Number(urlObj.searchParams.get("startLine")) || 1;
-        const endLine = Number(urlObj.searchParams.get("endLine")) || startLine + 59;
-        return sendJson(res, 200, expandProjectMapFile(projectRoot, { ref, startLine, endLine }));
+        const endLine = Number(urlObj.searchParams.get("endLine")) || 0;
+        const beforeLines = Number(urlObj.searchParams.get("beforeLines")) || 0;
+        const afterLines = Number(urlObj.searchParams.get("afterLines")) || 0;
+        return sendJson(
+          res,
+          200,
+          expandProjectMapFile(projectRoot, { ref, address, scope, version, line, startLine, endLine, beforeLines, afterLines })
+        );
+      }
+
+      if (method === "GET" && pathname === "/api/map/query") {
+        const projectRoot = urlObj.searchParams.get("projectRoot");
+        const query = urlObj.searchParams.get("query") ?? urlObj.searchParams.get("q") ?? "";
+        const asOf = urlObj.searchParams.get("asOf") || "";
+        const purpose = urlObj.searchParams.get("purpose") || "";
+        const threadId = urlObj.searchParams.get("threadId") || "";
+        const limit = Number(urlObj.searchParams.get("limit")) || 20;
+        const scopes = (urlObj.searchParams.get("scopes") || "").split(",").map((s) => s.trim()).filter(Boolean);
+        return sendJson(res, 200, queryProjectMemoryMap(projectRoot, { query, asOf, purpose, threadId, scopes, limit }));
+      }
+
+      if (method === "GET" && pathname === "/api/map/diff") {
+        const projectRoot = urlObj.searchParams.get("projectRoot");
+        const fromDate = urlObj.searchParams.get("fromDate") || "";
+        const toDate = urlObj.searchParams.get("toDate") || "";
+        const threadId = urlObj.searchParams.get("threadId") || "";
+        const out = diffProjectMemoryMap(projectRoot, { fromDate, toDate, threadId });
+        return sendJson(res, out.ok ? 200 : 400, out);
+      }
+
+      if (method === "GET" && pathname === "/api/map/occurrences") {
+        const projectRoot = urlObj.searchParams.get("projectRoot");
+        const query = urlObj.searchParams.get("query") ?? urlObj.searchParams.get("q") ?? "";
+        const expandAll = urlObj.searchParams.get("expandAll") === "true";
+        const out = collectProjectMapOccurrences(projectRoot, { query, expandAll });
+        return sendJson(res, out.ok ? 200 : 400, out);
+      }
+
+      if (method === "GET" && pathname === "/api/map/lock") {
+        const projectRoot = urlObj.searchParams.get("projectRoot");
+        return sendJson(res, 200, getProjectMapLockOwner(projectRoot));
       }
 
       if (method === "GET" && pathname === "/api/map/audit") {
@@ -491,6 +542,30 @@ export async function startDaemon(options = {}) {
         });
       }
 
+      if (method === "POST" && pathname === "/api/map/relate") {
+        const body = await readJsonBody(req);
+        const out = relateProjectMap(body.projectRoot, { relation: body.relation, thread: body.thread });
+        return sendJson(res, out?.ok === false ? 400 : 200, out);
+      }
+
+      if (method === "POST" && pathname === "/api/map/register-note") {
+        const body = await readJsonBody(req);
+        const out = registerProjectFreeNote(body.projectRoot, body);
+        return sendJson(res, out?.ok === false ? 400 : 200, out);
+      }
+
+      if (method === "POST" && pathname === "/api/map/curate") {
+        const body = await readJsonBody(req);
+        const out = curateProjectMemoryMap(body.projectRoot, body, { sessionId: body.sessionId || "console" });
+        return sendJson(res, out?.ok === false ? 400 : 200, out);
+      }
+
+      if (method === "POST" && pathname === "/api/map/origin") {
+        const body = await readJsonBody(req);
+        const out = resolveProjectMapOrigin(body.projectRoot, body.originMode);
+        return sendJson(res, out?.ok === false ? 400 : 200, out);
+      }
+
       if (method === "GET" && pathname === "/api/opinions") {
         const projectRoot = urlObj.searchParams.get("projectRoot");
         const status = urlObj.searchParams.get("status") || "all";
@@ -504,7 +579,14 @@ export async function startDaemon(options = {}) {
           const out = addProjectOpinion(body.projectRoot, { ...body, sourceSurface: body.sourceSurface || "ledger-core-console" });
           return sendJson(res, out.ok ? 200 : 400, out);
         }
-        const out = updateProjectOpinion(body.projectRoot, { id: body.id, op, userReply: body.userReply });
+        const out = updateProjectOpinion(body.projectRoot, {
+          id: body.id,
+          op,
+          userReply: body.userReply,
+          actionTaken: body.actionTaken,
+          appliedTargets: body.appliedTargets,
+          sessionId: body.sessionId,
+        });
         return sendJson(res, out.ok ? 200 : 400, out);
       }
 

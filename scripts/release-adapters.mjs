@@ -1,15 +1,17 @@
 #!/usr/bin/env node
 /**
- * 单一真源适配器打包与发布脚本（codex-ledger-memory / pi-ledger-memory）
+ * 单一真源适配器打包与发布脚本（codex-ledger-memory / pi-ledger-memory / opencode-ledger-memory）
  *
  * 所有对外文档与配置均以主仓 `adapters/<target>/` 为唯一真源：
  *   - adapters/codex/{README.md, SKILL.md, package.json, hook-dispatch.mjs, standalone-installer.mjs}
  *   - adapters/pi/{README.md, index.ts, package.json, standalone-installer.mjs}
+ *   - adapters/opencode/{README.md, SKILL.md, package.json, plugin.mjs, standalone-installer.mjs}
  *
  * 用法（默认仅预演：构建 + 脱敏扫描 + 冒烟测试 + npm publish --dry-run，绝不自动推送）：
  *   node scripts/release-adapters.mjs all
  *   node scripts/release-adapters.mjs codex --push-github --publish-npm
  *   node scripts/release-adapters.mjs pi --push-github --publish-npm
+ *   node scripts/release-adapters.mjs opencode --push-github --publish-npm
  *   node scripts/release-adapters.mjs all --push-github --publish-npm --notes="同步新版 README"
  */
 import fs from "node:fs";
@@ -34,10 +36,10 @@ if (SOURCE_ONLY && (PUSH_GITHUB || PUBLISH_NPM)) throw Error('--source-only is b
 const notesArg = args.find((a) => a.startsWith("--notes="));
 const CUSTOM_NOTES = notesArg ? notesArg.slice("--notes=".length) : "";
 
-const TARGETS = targetArg === "all" ? ["codex", "pi"] : [targetArg];
+const TARGETS = targetArg === "all" ? ["codex", "pi", "opencode"] : [targetArg];
 for (const t of TARGETS) {
-  if (t !== "codex" && t !== "pi") {
-    console.error(`❌ 未知目标 "${t}"，仅支持：codex | pi | all`);
+  if (t !== "codex" && t !== "pi" && t !== "opencode") {
+    console.error(`❌ 未知目标 "${t}"，仅支持：codex | pi | opencode | all`);
     process.exit(1);
   }
 }
@@ -187,7 +189,7 @@ async function buildAdapter(esbuild, target) {
       process.exit(1);
     }
 
-    // 冒烟 2：MCP Stdio tools/list 必须 >= 23
+    // 冒烟 2：MCP Stdio tools/list 必须 >= 25 且含 ledger_map / ledger_opinions
     const mcpInput = [
       JSON.stringify({
         jsonrpc: "2.0",
@@ -202,20 +204,20 @@ async function buildAdapter(esbuild, target) {
       input: mcpInput,
       encoding: "utf8",
       timeout: 8000,
-      env: { ...process.env, LEDGER_NO_AUTO_DAEMON: "1" },
+      env: { ...process.env, LEDGER_NO_AUTO_DAEMON: "1", LEDGER_PLATFORM: "codex" },
     });
     const toolsLine = (mcpRes.stdout || "").split(/\r?\n/).find((l) => l.includes('"id":2'));
     const toolNames = toolsLine ? (JSON.parse(toolsLine)?.result?.tools || []).map((t) => t.name) : [];
     const toolCount = toolNames.length;
-    if (toolCount !== 23) {
-      console.error(`❌ Codex MCP 冒烟失败：期望严格暴露 23 个标准模型工具，实测 ${toolCount}`);
+    if (toolCount < 25 || !toolNames.includes("ledger_map") || !toolNames.includes("ledger_opinions")) {
+      console.error(`❌ Codex MCP 冒烟失败：期望暴露 >= 25 个标准模型工具且含 ledger_map/ledger_opinions，实测 ${toolCount}`);
       process.exit(1);
     }
     if (toolNames.includes("app_principles_decide") || !toolNames.includes("ledger_principles_access")) {
       console.error("❌ Codex MCP 工具裁剪异常：应移除 app_principles_decide 并保留 ledger_principles_access");
       process.exit(1);
     }
-    console.log(`  ✅ Codex 冒烟通过（PreToolUse exit=2 · MCP 精简标准工具=${toolCount}）`);
+    console.log(`  ✅ Codex 冒烟通过（PreToolUse exit=2 · MCP 标准工具=${toolCount}，含 ledger_map/ledger_opinions）`);
   } else if (target === "pi") {
     fs.mkdirSync(path.join(outDir, "ext"), { recursive: true });
     fs.copyFileSync(path.join(adapterSrc, "index.ts"), path.join(outDir, "ext", "index.ts"));
@@ -233,11 +235,108 @@ async function buildAdapter(esbuild, target) {
 
     // 冒烟：导入打包后的 ledger-core.mjs
     const mod = await import(pathToFileURL(path.join(outDir, "dist/ledger-core.mjs")).href);
-    if (typeof mod.getProjectStatus !== "function" || typeof mod.writeActiveLedger !== "function") {
+    if (
+      typeof mod.getProjectStatus !== "function" ||
+      typeof mod.writeActiveLedger !== "function" ||
+      typeof mod.runLedgerMapTool !== "function" ||
+      typeof mod.runLedgerOpinionsTool !== "function"
+    ) {
       console.error("❌ Pi 核心包导出不完整");
       process.exit(1);
     }
-    console.log("  ✅ Pi 核心包冒烟通过（ledger-core.mjs 导出完整）");
+    console.log("  ✅ Pi 核心包冒烟通过（ledger-core.mjs 导出完整，含大记忆地图）");
+  } else if (target === "opencode") {
+    fs.mkdirSync(path.join(outDir, "plugin"), { recursive: true });
+    fs.copyFileSync(path.join(adapterSrc, "SKILL.md"), path.join(outDir, "SKILL.md"));
+    fs.copyFileSync(installerPath, path.join(outDir, "bin", "install-opencode.mjs"));
+    fs.copyFileSync(path.join(adapterSrc, "plugin.mjs"), path.join(outDir, "plugin", "opencode-plugin.mjs"));
+
+    await esbuild.build({
+      entryPoints: [path.join(MONO_ROOT, "packages/daemon/bin/ledger-stdio-bridge.mjs")],
+      outfile: path.join(outDir, "dist/mcp-bridge.mjs"),
+      bundle: true,
+      format: "esm",
+      platform: "node",
+      target: "node22",
+      treeShaking: true,
+      banner: { js: BANNER_CJS_SHIM },
+      nodePaths: [path.join(MONO_ROOT, "node_modules")],
+    });
+    await esbuild.build({
+      entryPoints: [path.join(adapterSrc, "plugin.mjs")],
+      outfile: path.join(outDir, "dist/opencode-plugin.mjs"),
+      bundle: true,
+      format: "esm",
+      platform: "node",
+      target: "node22",
+      treeShaking: true,
+      banner: { js: BANNER_CJS_SHIM },
+      nodePaths: [path.join(MONO_ROOT, "node_modules")],
+    });
+
+    // 冒烟 1：导入打包后的 opencode-plugin.mjs，验证 tool.execute.before 拦截写 PRINCIPLES.md
+    const smokeTmp = fs.mkdtempSync(path.join(os.tmpdir(), "lm-oc-smoke-"));
+    const prevBridge = process.env.LEDGER_NO_DAEMON_BRIDGE;
+    const prevHome = process.env.LEDGER_MEMORY_HOME;
+    try {
+      process.env.LEDGER_NO_DAEMON_BRIDGE = "1";
+      process.env.LEDGER_MEMORY_HOME = path.join(smokeTmp, "home");
+      const pluginMod = await import(pathToFileURL(path.join(outDir, "dist/opencode-plugin.mjs")).href);
+      if (typeof pluginMod.default !== "function" || typeof pluginMod.LedgerMemoryPlugin !== "function") {
+        console.error("❌ OpenCode 插件导出缺失（需 default 与 LedgerMemoryPlugin）");
+        process.exit(1);
+      }
+      const hooks = await pluginMod.default({ directory: smokeTmp });
+      let blocked = false;
+      try {
+        await hooks["tool.execute.before"](
+          { tool: "write", sessionID: "smoke-oc", callID: "c1" },
+          { args: { path: path.join(smokeTmp, "proj-ledger-memory", "PRINCIPLES.md"), content: "bad" } }
+        );
+      } catch (e) {
+        if (/PRINCIPLES|安全防线/i.test(String(e?.message || e))) blocked = true;
+      }
+      if (!blocked) {
+        console.error("❌ OpenCode tool.execute.before 冒烟失败：未拦截 PRINCIPLES.md 写入");
+        process.exit(1);
+      }
+    } finally {
+      if (prevBridge === undefined) delete process.env.LEDGER_NO_DAEMON_BRIDGE;
+      else process.env.LEDGER_NO_DAEMON_BRIDGE = prevBridge;
+      if (prevHome === undefined) delete process.env.LEDGER_MEMORY_HOME;
+      else process.env.LEDGER_MEMORY_HOME = prevHome;
+      fs.rmSync(smokeTmp, { recursive: true, force: true });
+    }
+
+    // 冒烟 2：MCP Stdio tools/list 必须 >= 25 且含 ledger_map / ledger_opinions
+    const mcpInput = [
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "smoke-opencode", version: "1.0.0" } },
+      }),
+      JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    ].join("\n") + "\n";
+    const mcpRes = spawnSync(process.execPath, [path.join(outDir, "dist/mcp-bridge.mjs")], {
+      input: mcpInput,
+      encoding: "utf8",
+      timeout: 8000,
+      env: { ...process.env, LEDGER_NO_AUTO_DAEMON: "1", LEDGER_PLATFORM: "opencode" },
+    });
+    const toolsLine = (mcpRes.stdout || "").split(/\r?\n/).find((l) => l.includes('"id":2'));
+    const toolNames = toolsLine ? (JSON.parse(toolsLine)?.result?.tools || []).map((t) => t.name) : [];
+    const toolCount = toolNames.length;
+    if (toolCount < 25 || !toolNames.includes("ledger_map") || !toolNames.includes("ledger_opinions")) {
+      console.error(`❌ OpenCode MCP 冒烟失败：期望暴露 >= 25 个标准模型工具且含 ledger_map/ledger_opinions，实测 ${toolCount}`);
+      process.exit(1);
+    }
+    if (toolNames.includes("app_principles_decide") || !toolNames.includes("ledger_principles_access")) {
+      console.error("❌ OpenCode MCP 工具裁剪异常：应移除 app_principles_decide 并保留 ledger_principles_access");
+      process.exit(1);
+    }
+    console.log(`  ✅ OpenCode 冒烟通过（tool.execute.before 拦截成功 · MCP 标准工具=${toolCount}，含 ledger_map/ledger_opinions）`);
   }
 
   sanitizeScan(outDir);
@@ -258,7 +357,9 @@ async function buildAdapter(esbuild, target) {
   const mustHave =
     target === "codex"
       ? ["README.md", "LICENSE", "SKILL.md", "bin/install-codex.mjs", "dist/mcp-bridge.mjs", "dist/hook-dispatch.mjs"]
-      : ["README.md", "LICENSE", "bin/install-pi.mjs", "ext/index.ts", "dist/ledger-core.mjs"];
+      : target === "opencode"
+        ? ["README.md", "LICENSE", "SKILL.md", "bin/install-opencode.mjs", "plugin/opencode-plugin.mjs", "dist/mcp-bridge.mjs", "dist/opencode-plugin.mjs"]
+        : ["README.md", "LICENSE", "bin/install-pi.mjs", "ext/index.ts", "dist/ledger-core.mjs"];
   const missing = mustHave.filter((f) => !packedPaths.has(f));
   if (missing.length > 0) {
     console.error(`❌ npm pack 产物缺失必选文件：${missing.join(", ")}`);

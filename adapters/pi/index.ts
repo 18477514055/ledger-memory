@@ -61,6 +61,7 @@ const choices = (...values: string[]) => ({ type: "string", enum: values });
 const array = (items: object) => ({ type: "array", items });
 const strings = array(str);
 const object = (properties: Record<string, object>, required: string[] = []) => ({ type: "object", properties, required, additionalProperties: false });
+const anyObj = { type: "object", additionalProperties: true };
 const hotState = object({ cursor: str, nextAction: str, deadEnds: strings, tempRules: strings });
 const v5Fields = {
 	status: str, customLabel: str, confidence: str, scope: strings, triggers: strings, files: strings,
@@ -75,9 +76,11 @@ const tools: [string, string, Record<string, object>, string[]?][] = [
 	["ledger_read", "读取台账、清单或卡片；entry 如 D1/g1/L1，留空列卡。", {
 		target: choices(...docKind.enum, "manifest"), entry: str, includeRetired: bool,
 	}],
-	["ledger_write", "写台账（默认追加）、流水或单卡；原则需工作台限时授权。决策支持 v5 元数据。", {
+	["ledger_write", "写台账（默认追加）、稳定事项、流水或单卡；原则需工作台限时授权。决策支持 v5 元数据。", {
 		target: docKind, mode: choices("append", "replace"), content: str, summary: str, entry: str, title: str, body: str,
 		ifRevision: num, ifMatch: str, preview: bool, v5: object(v5Fields), hotState,
+		workItem: anyObj, workAction: choices("list", "read", "merge", "restore", "maintain"),
+		workRef: str, activeHash: str, newActive: str, cursor: num,
 	}],
 	["ledger_archive", "按连续原文 entriesText 归档，或 plan=true 后带 ifRevision 和 blocks 分层归档。", {
 		entriesText: str, remainingActiveText: str, reason: str, verifySource: bool, entries: str, newActive: str, label: str, ifMatch: str,
@@ -109,7 +112,9 @@ const tools: [string, string, Record<string, object>, string[]?][] = [
 		supersedes: strings, reason: str, includeRetired: bool, preview: bool,
 	}],
 	["ledger_index", "生成卡片索引，默认只读。", { kind: cardKind, modelScores: { type: "object", additionalProperties: { type: "number" } }, writeCache: bool }],
-	["ledger_search", "全记忆面关键词检索，limit 是 pageSize 的兼容别名。", { query: str, scopes: strings, limit: num, page: num, pageSize: num }, ["query"]],
+	["ledger_search", "全记忆面关键词检索，支持 13 面统一检索与跨面证据；limit 是 pageSize 的兼容别名。", {
+		query: str, scopes: strings, limit: num, page: num, pageSize: num, unified: bool, evidence: bool, external: bool,
+	}, ["query"]],
 	["ledger_extension", "列出、注册、读写、移除自定义记忆。", {
 		op: choices("list", "register", "read", "write", "remove"), id: str, name: str, mode: choices("decisions", "goals", "lessons", "plain", "active", "journal"),
 		description: str, injectSummary: bool, key: str, content: str, writeMode: choices("append", "replace"), deleteFiles: bool,
@@ -118,6 +123,27 @@ const tools: [string, string, Record<string, object>, string[]?][] = [
 	["ledger_principles_access", "查询原则授权窗口；只能由使用者在工作台开启。", { reason: str }],
 	["ledger_compact", "通过本周期落盘与分流检查后，请求 Pi 原生异步压缩。", { note: str }],
 	["ledger_checkpoint", "阶段检查点：请求使用者选择记录、压缩、交接或跳过；不会自行执行。", { summary: str }],
+	["ledger_map", "大记忆地图：全记忆面总览、多维/历史日期检索、连续原文翻页、逐字出现频次、双日期对比、关系/自由笔记登记、整理与撤销事务、同源冲突与非递归审计。", {
+		op: choices("overview", "query", "expand", "occurrences", "diff", "relate", "register_note", "curate", "origin", "audit"),
+		query: str, scopes: strings, status: str, asOf: str, fromDate: str, toDate: str, threadId: str,
+		purpose: choices("current", "history"), excludeRefs: strings, limit: num, expandAll: bool,
+		address: str, scope: str, ref: str, version: str, line: num, startLine: num, endLine: num, beforeLines: num, afterLines: num,
+		relation: anyObj, thread: anyObj, relPath: str, title: str,
+		management: choices("readonly", "managed", "extract"), outsideMemory: bool, note: str,
+		curateAction: choices("plan", "batch", "undo_batch", "merge", "undo_merge", "render_offline"),
+		batchSize: num, dryRun: bool, keys: strings,
+		reviews: array(object({ key: str, version: str, summary: str }, ["key", "version", "summary"])),
+		allowHighImpact: bool, batchId: str, canonicalKey: str, mergeKeys: strings, sources: array(anyObj),
+		mergeId: str, reason: str, originMode: choices("branch", "independent_copy", "moved"),
+		auditAction: choices("query", "record_outcome"), auditId: str, continuationOk: bool,
+		adoption: choices("unknown", "fetched", "cited", "verified"), stage: str, onlyDeliveryMismatch: bool,
+	}, ["op"]],
+	["ledger_opinions", "项目级共用意见暂存（list/add/resolve/dismiss/delete），仅在用户主动询问或点名处理时使用。", {
+		op: choices("list", "add", "resolve", "dismiss", "delete"),
+		status: choices("all", "open", "resolved", "dismissed"), id: str, text: str,
+		targetRef: str, targetCard: str, selectedText: str, page: str, returnLocation: str,
+		sourceSurface: str, userReply: str, actionTaken: str, appliedTargets: strings,
+	}, ["op"]],
 ];
 
 type Args = Record<string, any>;
@@ -160,10 +186,15 @@ async function runTool(core: any, ctx: ExtensionContext, name: string, args: Arg
 			if (out?.ok !== false) notify("/api/sync/project", { platform, conversationId: input.conversationId, projectRoot: root });
 			return out;
 		}
-		case "ledger_read":
+		case "ledger_read": {
 			if (t === "manifest") return core.readManifest(root);
 			if (!cardKind.enum.includes(t)) return core.readCoreDocument(root, t);
-			return args.entry ? core.readCard(root, t, args.entry) : core.listCards(root, t, { includeRetired: args.includeRetired });
+			if (args.entry) {
+				const card = core.readCard(root, t, args.entry);
+				return card ? core.annotateCardReadWithMap(root, t, args.entry, card) : card;
+			}
+			return core.listCards(root, t, { includeRetired: args.includeRetired });
+		}
 		case "ledger_write":
 			if (t === "active") return core.writeActiveLedger(root, { ...a, content });
 			if (t === "journal" || t === "principles") {
@@ -222,6 +253,8 @@ async function runTool(core: any, ctx: ExtensionContext, name: string, args: Arg
 			const choice = ctx.hasUI ? await ctx.ui.select(args.summary || "阶段检查点", options) : undefined;
 			return { ok: true, options, choice: choice ?? null, needsUserChoice: !ctx.hasUI };
 		}
+		case "ledger_map": return core.runLedgerMapTool(root, args, { sessionId });
+		case "ledger_opinions": return core.runLedgerOpinionsTool(root, args, { sessionId });
 	}
 	return { ok: false, error: `不支持的操作：${name} ${args.op || ""}` };
 }

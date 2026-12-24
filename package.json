@@ -1,6 +1,6 @@
 {
   "name": "ledger-memory-monorepo",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "private": true,
   "type": "module",
   "description": "Ledger Memory（台账记忆）跨平台统一主仓：共享零依赖 Core (@ledger-memory/core) + 本地按需自启 Daemon (@ledger-memory/daemon) + 独立 Web 看板与插件中心 + Electron 桌面管理器 + 无头 CLI。",
@@ -23,12 +23,14 @@
     "test:audit-fixes": "node tests/audit-fixes.test.mjs",
     "test:anchor": "node tests/file-anchor-budget.test.mjs",
     "test:map": "node tests/memory-map-console.test.mjs",
+    "test:map-core": "node tests/memory-map-core.test.mjs",
     "test": "node tests/core-v4.test.mjs && node tests/daemon-mcp.test.mjs && node tests/plugin-discovery.test.mjs && node tests/mutation-probes.test.mjs && node tests/audit-fixes.test.mjs && node tests/cross-platform-compat.test.mjs && node tests/file-anchor-budget.test.mjs && node tests/memory-map-console.test.mjs && npm run test:parity",
-    "test:parity": "node tests/v5-bridge.test.mjs && node tests/cards-parity.test.mjs && node tests/inject-parity.test.mjs && node tests/mcp-parity.test.mjs && node tests/codex-parity.test.mjs && node tests/pi-parity.test.mjs",
+    "test:parity": "node tests/v5-bridge.test.mjs && node tests/cards-parity.test.mjs && node tests/inject-parity.test.mjs && node tests/mcp-parity.test.mjs && node tests/codex-parity.test.mjs && node tests/pi-parity.test.mjs && node tests/opencode-parity.test.mjs",
     "guard:public": "node scripts/pre-push-guard.mjs",
     "release:adapters:dry": "node scripts/release-adapters.mjs all",
     "release:codex": "node scripts/release-adapters.mjs codex",
-    "release:pi": "node scripts/release-adapters.mjs pi"
+    "release:pi": "node scripts/release-adapters.mjs pi",
+    "release:opencode": "node scripts/release-adapters.mjs opencode"
   },
   "devDependencies": {
     "esbuild": "^0.25.0"

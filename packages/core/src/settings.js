@@ -43,8 +43,8 @@ export const PLATFORM_SETTING_PROFILES = {
   opencode: {
     id: "opencode",
     name: "OpenCode",
-    badge: "JS 进程内插件钩子（Phase 2）",
-    mechanism: "通过 Streamable HTTP MCP 与 .opencode/plugins JS 钩子（tool.execute.before）实现原则物理防线与事件采集。",
+    badge: "原生 JS 插件钩子 + 25 工具 MCP",
+    mechanism: "通过 opencode.json 挂载本地 MCP 桥（25 工具）与 .config/opencode/plugins JS 钩子（tool.execute.before 原则物理防线、tool.execute.after、system.transform、session.compacting 与 session 事件）。",
   },
   daemon: {
     id: "daemon",
@@ -864,7 +864,7 @@ export const SETTING_SPECS = [
     key: "stopRecoveryGate",
     page: "exclusive",
     group: "agy-hook",
-    platforms: ["antigravity", "codex", "pi"],
+    platforms: ["antigravity", "codex", "pi", "opencode"],
     exclusive: true,
     kind: "boolean",
     label: "回合收尾防漏追回",

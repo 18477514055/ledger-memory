@@ -1,6 +1,6 @@
 # 记忆枢纽 · Ledger Memory
 
-> **一套平台无关的项目级记忆内核（Core + 本地 Daemon + 桌面控制台），加上四个主流 Coding Agent 的深度适配。**
+> **一套平台无关的项目级记忆内核（Core + 本地 Daemon + 桌面控制台），加上五个主流 Coding Agent 的深度适配。**
 > 管的不是聊天记录，是**项目自身的记忆载体 —— 台账**。
 
 `github.com/18477514055/ledger-memory` · MIT · 核心 `@ledger-memory/core` 零第三方运行时依赖（纯 Node.js ESM）
@@ -60,20 +60,21 @@ GUI 上那句"已截断"是**客户端预览的显示折行**，模型拿到的�
 └───────────────────────────┬──────────────────────────────────┘
                             │ 共享 core
 ┌───────────────────────────▼──────────────────────────────────┐
-│  @ledger-memory/core   22 个模块 · 零第三方运行时依赖           │
-│  协议 · 指纹 · 台账 · 卡片 · 胶囊 · 注入 · 压缩 · 检索 · 看板   │
+│  @ledger-memory/core   同源 Phase 1–3 内核 · 零第三方运行时依赖 │
+│  协议 · 指纹 · 台账 · 稳定事项 · 卡片 · 统一检索 · 大记忆地图   │
 └───────┬──────────┬──────────┬──────────┬─────────────────────┘
-        │          │          │          │
-      DSH     Antigravity    Codex       Pi        （+ OpenCode 规划中）
+        │          │          │          │          │
+      DSH     Antigravity    Codex       Pi      OpenCode
 ```
 
 | 包 | 职责 |
 |---|---|
-| `packages/core` | 平台无关协议内核：V5 卡片与状态、V4/V3 清单、文件指纹、台账读写、扩展记忆、日志与胶囊、检索、文件锚定、注入、压缩保护、共享生命周期与看板服务 |
-| `packages/daemon` | 本地统一服务：标准 Streamable HTTP MCP 端点 + Hook API + Board API + 设置/原则/插件管理 + 审计流 + 插件自动发现 |
-| `packages/desktop` | 「记忆枢纽」桌面控制台（Fluent 2，浅色默认 + 一键深色，原生快捷键） |
-| `adapters/codex` | Codex CLI 适配：`config.toml` MCP 桥 + `hooks.json` + `SKILL.md` |
-| `adapters/pi` | Pi Coding Agent 适配：原生 TypeScript Extension |
+| `packages/core` | 平台无关协议内核：V5 卡片与状态、Phase 1–3 稳定事项 `workItem`、13 面统一检索与跨面证据、大记忆地图与共用意见暂存、V4/V3 清单、文件指纹、台账读写、扩展记忆、日志与胶囊、文件锚定、注入、压缩保护、共享生命周期与看板服务 |
+| `packages/daemon` | 本地统一服务：标准 Streamable HTTP MCP 端点（25 标准模型工具）+ Hook API + Board/Map API + 设置/原则/插件管理 + 审计流 + 插件自动发现 |
+| `packages/desktop` | 「记忆枢纽」桌面控制台（Fluent 2，浅色默认 + 一键深色，原生快捷键，含单项目大记忆地图与意见暂存） |
+| `adapters/codex` | Codex CLI 适配：`config.toml` MCP 桥（25 工具）+ `hooks.json` + `SKILL.md` |
+| `adapters/pi` | Pi Coding Agent 适配：原生 TypeScript Extension（25 工具） |
+| `adapters/opencode` | OpenCode 适配：`opencode.json` MCP 桥（25 工具）+ 原生 JS 插件钩子（`tool.execute.before` / `system.transform` / `session.compacting` / `event`） |
 
 ---
 
@@ -81,13 +82,13 @@ GUI 上那句"已截断"是**客户端预览的显示折行**，模型拿到的�
 
 | 平台 | npm 包 | 接入方式 | 这个平台做的事 |
 |---|---|---|---|
-| **DeepSeek Harness (DSH)** | `dsh-ledger-memory` | Cordis 宿主插件 | 1.9.0 参考实现：V5 记忆、内核压缩、交互卡片、原生看板 |
-| **Antigravity (反重力)** | `agy-ledger-memory` | 5 个 Lifecycle Hooks + 23 个 MCP 工具 | 通过 PreInvocation 与轨迹识别压缩、预存胶囊并恢复；有无 Daemon 都走同一生命周期 |
-| **OpenAI Codex CLI** | `codex-ledger-memory` | 本地 MCP 桥（23 工具）+ 10 个事件 + Skill | 须信任钩子。PostCompact 只登记，在 SessionStart(compact) 或下一个可注入事件恢复 |
-| **Pi Coding Agent** | `pi-ledger-memory` | 原生 TypeScript Extension | 23 个原生工具、隐藏上下文消息、压前压后事件、收尾检查与 `/ledger` 命令 |
-| *OpenCode* | *规划中* | *Streamable HTTP MCP + 进程内钩子* | *`tool.execute.before` 原则物理防线* |
+| **DeepSeek Harness (DSH)** | `dsh-ledger-memory` | Cordis 宿主插件 | 1.10.0 参考实现：Phase 1–3 长程连续性、大记忆地图、25 工具、内核压缩、交互卡片、原生看板 |
+| **Antigravity (反重力)** | `agy-ledger-memory` | 5 个 Lifecycle Hooks + 25 个 MCP 工具 + MCP App 工作台 | 通过 PreInvocation 与轨迹识别压缩、预存胶囊并恢复；内置大记忆地图与共用意见工作台；有无 Daemon 都走同一生命周期 |
+| **OpenAI Codex CLI** | `codex-ledger-memory` | 本地 MCP 桥（25 工具）+ 10 个事件 + Skill | 须信任钩子。PostCompact 只登记，在 SessionStart(compact) 或下一个可注入事件恢复 |
+| **Pi Coding Agent** | `pi-ledger-memory` | 原生 TypeScript Extension | 25 个原生工具、隐藏上下文消息、压前压后事件、收尾检查与 `/ledger` 命令 |
+| **OpenCode** | `opencode-ledger-memory` | 本地 MCP 桥（25 工具）+ 原生 JS 进程内插件 | `tool.execute.before` 原则物理防线、`experimental.chat.system.transform` 注入、`experimental.session.compacting` 压前固化与 `event` 生命周期 |
 
-DSH 是独立的参考实现，另三端共用本仓 Core。四端可以指向同一项目目录；会话 ID、压缩周期及工具回执仍按宿主隔离。上表描述当前源码，不代表 npm 已发布版本。
+DSH 是独立的参考实现，另四端共用本仓 Core。五端可以指向同一项目目录；会话 ID、压缩周期及工具回执仍按宿主隔离。上表描述当前源码，不代表 npm 已发布版本。
 
 ### V5 记忆在各端如何工作
 

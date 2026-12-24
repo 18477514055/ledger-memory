@@ -1,0 +1,35 @@
+{
+  "name": "opencode-ledger-memory",
+  "version": "3.2.0",
+  "description": "项目台账（Ledger Memory for OpenCode）—— 原生 OpenCode 插件（原则物理拦截、系统提示注入、压前固化与压后恢复）、MCP Stdio 桥接器（25 个标准模型工具，含大记忆地图 ledger_map / ledger_opinions、稳定事项 workItem 与 13 面统一检索）与 SKILL.md，支持本地 Daemon 协同与离线降级。",
+  "keywords": [
+    "opencode",
+    "ledger",
+    "memory",
+    "mcp",
+    "plugin",
+    "coding-agent",
+    "context"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/18477514055/opencode-ledger-memory.git"
+  },
+  "homepage": "https://github.com/18477514055/opencode-ledger-memory#readme",
+  "bin": {
+    "opencode-ledger-memory": "bin/install-opencode.mjs"
+  },
+  "files": [
+    "dist",
+    "bin",
+    "plugin",
+    "SKILL.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}

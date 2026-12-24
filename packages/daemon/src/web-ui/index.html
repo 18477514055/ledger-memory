@@ -140,6 +140,8 @@
             <p class="muted">与插件页同等视图，按顶部项目切换器切换已登记项目；地图只读严禁批注（M56），意见暂存与 DSH 看板读写同一份项目文件（M66）。</p>
           </div>
           <div class="btn-group">
+            <button class="btn" id="btnMapCuratePlan">评估整理计划</button>
+            <button class="btn" id="btnMapRenderOffline">刷新离线总图</button>
             <button class="btn" id="btnRefreshMap">刷新地图与意见</button>
           </div>
         </div>
@@ -155,8 +157,16 @@
 
           <div class="pane pane-right">
             <div class="surface-block">
+              <div class="toolbar-row" style="margin-top:0;">
+                <input type="search" id="mapQueryInput" class="fluent-input" aria-label="查地图" placeholder="按问题、对象/别称、卡号或模糊描述查地图…" />
+                <div class="btn-group">
+                  <button class="btn" id="btnMapQuery">查地图</button>
+                  <button class="btn" id="btnMapBack" disabled>返回上一位置</button>
+                </div>
+              </div>
               <h3 id="mapThreadDetailTitle">选择左侧问题主线查看沿革与关系</h3>
-              <div id="mapThreadDetailBody" class="stack-list"></div>
+              <div class="chip-row" id="mapModeTabs" role="group" aria-label="主线读法（M54）"></div>
+              <div id="mapModeBody" class="stack-list"></div>
               <div id="mapExpandBox" class="hidden" style="margin-top:10px;">
                 <div class="btn-group" style="margin-bottom:6px;">
                   <button class="btn" id="btnMapExpandPrev">向前翻页</button>

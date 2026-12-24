@@ -65,9 +65,9 @@ export const SUPPORTED_PLATFORMS = [
     id: "opencode",
     name: "OpenCode",
     packageName: "opencode-ledger-memory",
-    phase: 2,
-    adapterMode: "streamable-http-mcp+js-plugin",
-    description: "Phase 2 规划：Streamable HTTP MCP + .opencode/plugins JS 进程内钩子（tool.execute.before 原则物理防线）+ 内置降级 Core。",
+    phase: 1,
+    adapterMode: "mcp-stdio+js-plugin",
+    description: "原生 OpenCode 插件（plugins/ledger-memory.js，含 tool.execute.before 原则物理防线、系统提示注入、压前固化与压后恢复）+ 本地 MCP Stdio 桥接（25 工具），支持 Daemon 协同与离线降级。",
   },
 ];
 
@@ -289,12 +289,23 @@ export function discoverUpcomingHosts({ homeDir = os.homedir() } = {}) {
   const piCfg = readJsonSafe(path.join(piAgentDir, "ledger-memory.json"), { enabled: true });
   const piInstalled = fs.existsSync(piExtEntry) || fs.existsSync(path.join(piAgentDir, "extensions", "ledger-memory.ts"));
 
-  // 3. OpenCode (~/.config/opencode)
-  const opencodeDir = path.join(homeDir, ".config", "opencode");
+  // 3. OpenCode（尊重 OPENCODE_CONFIG_DIR，默认 ~/.config/opencode）
+  const opencodeDir =
+    process.env.OPENCODE_CONFIG_DIR && process.env.OPENCODE_CONFIG_DIR.trim()
+      ? path.resolve(process.env.OPENCODE_CONFIG_DIR.trim())
+      : path.join(homeDir, ".config", "opencode");
   const opencodePlugins = path.join(opencodeDir, "plugins");
-  const opencodeInstalled =
-    fs.existsSync(path.join(opencodePlugins, "opencode-ledger-memory")) ||
-    fs.existsSync(path.join(opencodePlugins, "ledger-memory.js"));
+  const opencodePluginFile = path.join(opencodePlugins, "ledger-memory.js");
+  const opencodeLegacyPluginDir = path.join(opencodePlugins, "opencode-ledger-memory");
+  const opencodeCfgPath = path.join(opencodeDir, "opencode.json");
+  const opencodeSkillPath = path.join(opencodeDir, "skills", "ledger-memory", "SKILL.md");
+  const opencodeRuntimeMeta = readJsonSafe(path.join(getRuntimeRoot("opencode"), "manifest.json"), null);
+  const opencodeCfg = readJsonSafe(opencodeCfgPath, null);
+  const opencodeMcpEntry = opencodeCfg?.mcp?.servers?.["ledger-memory"] || opencodeCfg?.mcp?.["ledger-memory"] || null;
+  const opencodeHasPlugin = fs.existsSync(opencodePluginFile) || fs.existsSync(opencodeLegacyPluginDir);
+  const opencodeHasMcp = Boolean(opencodeMcpEntry);
+  const opencodeInstalled = opencodeHasPlugin || opencodeHasMcp;
+  const opencodeDisabledInJson = opencodeMcpEntry?.enabled === false;
 
   return [
     {
@@ -343,10 +354,29 @@ export function discoverUpcomingHosts({ homeDir = os.homedir() } = {}) {
       hostDetected: fs.existsSync(opencodeDir),
       hostPath: opencodeDir,
       installed: opencodeInstalled,
-      version: null,
-      installPath: opencodeInstalled ? opencodePlugins : null,
-      serviceEnabled: opencodeInstalled && isPlatformEnabled("opencode"),
-      health: !fs.existsSync(opencodeDir) ? "host_not_found" : opencodeInstalled ? "installed_external" : "phase2_planned",
+      version: opencodeInstalled ? opencodeRuntimeMeta?.version || "3.2.0" : null,
+      installPath: opencodeHasPlugin
+        ? fs.existsSync(opencodePluginFile)
+          ? opencodePluginFile
+          : opencodeLegacyPluginDir
+        : opencodeHasMcp
+          ? opencodeCfgPath
+          : null,
+      realPath: opencodeInstalled ? resolveRealSafe(opencodeDir) : null,
+      isLink: false,
+      protocolV4Supported: opencodeInstalled,
+      daemonBridgeSupported: opencodeInstalled,
+      hasPlugin: opencodeHasPlugin,
+      hasMcp: opencodeHasMcp,
+      hasSkill: fs.existsSync(opencodeSkillPath),
+      serviceEnabled: opencodeInstalled ? !opencodeDisabledInJson && isPlatformEnabled("opencode") : false,
+      health: !fs.existsSync(opencodeDir)
+        ? "host_not_found"
+        : !opencodeInstalled
+          ? "not_installed"
+          : opencodeHasPlugin && opencodeHasMcp
+            ? "ready_v4_daemon"
+            : "installed_external",
     },
   ];
 }
@@ -606,6 +636,30 @@ export function togglePlatformService(platformId, enabled, { homeDir = os.homedi
     if (fs.existsSync(piCfgPath)) backupPluginConfig("pi", [piCfgPath]);
     writeJsonAtomic(piCfgPath, { ...prev, enabled: on, updatedAt: formatLocalTime(new Date(), true) });
     return { ok: true, platform: "pi", enabled: on, note: "已更新 Pi 扩展运行开关（立即生效）" };
+  }
+
+  if (platformId === "opencode") {
+    const ocDir =
+      process.env.OPENCODE_CONFIG_DIR && process.env.OPENCODE_CONFIG_DIR.trim()
+        ? path.resolve(process.env.OPENCODE_CONFIG_DIR.trim())
+        : path.join(homeDir, ".config", "opencode");
+    const ocCfgPath = path.join(ocDir, "opencode.json");
+    if (fs.existsSync(ocCfgPath)) {
+      const cfg = readJsonSafe(ocCfgPath, null);
+      if (cfg?.mcp?.servers?.["ledger-memory"]) {
+        const bk = backupPluginConfig("opencode", [ocCfgPath]);
+        cfg.mcp.servers["ledger-memory"].enabled = on;
+        writeJsonAtomic(ocCfgPath, cfg);
+        return {
+          ok: true,
+          platform: "opencode",
+          enabled: on,
+          backupId: bk.backupId,
+          note: "已更新 OpenCode opencode.json 与全局开关（Hook 立即生效，MCP 重启生效）",
+        };
+      }
+    }
+    return { ok: true, platform: "opencode", enabled: on, note: "已切换 OpenCode 服务开关（Hook 引擎将立即生效）。" };
   }
 
   if (platformId === "dsh") {

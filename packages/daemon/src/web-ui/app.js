@@ -28,6 +28,19 @@
     mapOverview: null,
     mapSelectedThreadId: "",
     mapExpandState: null,
+    // 六读法（M54）与位置栈（M21）状态
+    mapMode: "current",
+    mapQueryText: "",
+    mapQueryRes: null,
+    mapObjectQuery: "",
+    mapObjectRes: null,
+    mapOccRes: null,
+    mapDiffFrom: "",
+    mapDiffTo: "",
+    mapDiffRes: null,
+    mapTrail: [],
+    mapSideItem: null,
+    mapReply: {},
     opinions: [],
   };
 
@@ -784,140 +797,599 @@
     await Promise.all([loadBoardItems(), loadMemoryMapTab(), loadHistoryView(), loadPrinciples()]);
   };
 
+  // ── 单项目大记忆地图：六读法（M54）+ 共用意见暂存（M57–M69）──────────────
+  // ★ 顺序照用户原答：先看目前结论和条件 → 时间顺序 → 树形分支与合流 →
+  //   以对象为中心 → 两时点对比 → 原文与归纳左右对照。
+  const MAP_READ_MODES = [
+    ["current", "① 现行结论与转折"],
+    ["timeline", "② 时间顺序"],
+    ["tree", "③ 分支与合流"],
+    ["object", "④ 对象中心"],
+    ["diff", "⑤ 两时点对比"],
+    ["side", "⑥ 原文对照"],
+  ];
+  const MAP_EFFECT_KINDS = new Set(["revises", "supersedes", "revokes", "corrects_error", "contradicts"]);
+  const mapTimeOf = (row) => String(row?.effectiveAt || row?.recordedAt || row?.at || row?.date || "");
+  const mapByTimeAsc = (a, b) => mapTimeOf(a).localeCompare(mapTimeOf(b));
+  const mapByTimeDesc = (a, b) => mapTimeOf(b).localeCompare(mapTimeOf(a));
+  function mapRelLabel(r) {
+    if (!r) return "";
+    return (r.fromCard || r.fromRef || r.fromClaim || "?") + " —[" + (r.kind || "?") + (r.source ? "/" + r.source : "") + "]→ " + (r.toCard || r.toRef || r.toClaim || "?");
+  }
+  /**
+   * ★ 确证与候选必须分开：confirmed !== true 一律当候选，绝不判已生效。
+   * ★ Core 现给 confirmedRevisions / revisionCandidates；DSH 端只有 revisions + revisionCandidates。
+   *   同一条关系按 id 只落一个桶，避免 revisions 与 revisionCandidates 重复计数。
+   */
+  function mapSplitRevisions(item) {
+    const seen = new Set();
+    const keyOf = (r) => r?.id || mapRelLabel(r);
+    const take = (list) => (list || []).filter((r) => { const k = keyOf(r); if (seen.has(k)) return false; seen.add(k); return true; });
+    if (Array.isArray(item?.confirmedRevisions)) {
+      const confirmed = take(item.confirmedRevisions);
+      const candidates = take(item.revisionCandidates || []);
+      for (const r of item.revisions || []) {
+        if (seen.has(keyOf(r))) continue;
+        (r.confirmed === true ? confirmed : candidates).push(r);
+        seen.add(keyOf(r));
+      }
+      return { confirmed, candidates };
+    }
+    const all = take([...(item?.revisions || []), ...(item?.revisionCandidates || [])]);
+    return { confirmed: all.filter((r) => r.confirmed === true), candidates: all.filter((r) => r.confirmed !== true) };
+  }
+  function pushMapTrail() {
+    state.mapTrail = [...state.mapTrail.slice(-11), {
+      mode: state.mapMode,
+      threadId: state.mapSelectedThreadId,
+      query: state.mapQueryText,
+      objectQuery: state.mapObjectQuery,
+      expanded: state.mapExpandState?.address || "",
+    }];
+  }
+  function popMapTrail() {
+    const last = state.mapTrail[state.mapTrail.length - 1];
+    if (!last) return;
+    state.mapTrail = state.mapTrail.slice(0, -1);
+    state.mapMode = last.mode || "current";
+    if (last.threadId) state.mapSelectedThreadId = last.threadId;
+    state.mapQueryText = last.query || "";
+    state.mapObjectQuery = last.objectQuery || "";
+    if (last.expanded) expandConsoleMapFile({ address: last.expanded });
+    else state.mapExpandState = null;
+    renderMemoryMapTab();
+  }
+  const mapQ = () => `projectRoot=${encodeURIComponent(state.currentProject || "")}`;
+
   async function loadMemoryMapTab() {
     if (!state.currentProject) return;
     try {
-      const q = `projectRoot=${encodeURIComponent(state.currentProject)}`;
-      const [ov, ops] = await Promise.all([api(`/api/map/overview?${q}`), api(`/api/opinions?${q}&status=all`)]);
+      const [ov, ops] = await Promise.all([api(`/api/map/overview?${mapQ()}`), api(`/api/opinions?${mapQ()}&status=all`)]);
       state.mapOverview = ov;
       state.opinions = ops.opinions || [];
-      if (!state.mapSelectedThreadId && ov.threads?.length) state.mapSelectedThreadId = ov.threads[0].id;
+      if (ov.ok === false) {
+        // ★ 存储损坏 / 读失败：只报缺口，不写任何东西（M99a）。
+        $("mapSummaryGrid").innerHTML = `<div class="surface-block"><strong>地图存储不可用</strong><div class="muted">${esc(ov.reason || "未知原因")}</div><div class="muted">${esc(ov.note || "已停止一切写入，原件保持原样。")}</div></div>`;
+        return;
+      }
+      if (!state.mapSelectedThreadId && (ov.threads || []).length) state.mapSelectedThreadId = ov.threads[0].id;
       renderMemoryMapTab();
     } catch (e) {
       if ($("mapSummaryGrid")) $("mapSummaryGrid").innerHTML = `<div class="muted">暂无法加载大记忆地图：${esc(e.message)}</div>`;
     }
   }
 
+  function currentThread() {
+    const ov = state.mapOverview;
+    if (!ov) return null;
+    return (ov.threadDetails || ov.threads || []).find((x) => x.id === state.mapSelectedThreadId) || null;
+  }
+
   function renderMemoryMapTab() {
     const ov = state.mapOverview;
-    if (!ov || !$("mapSummaryGrid")) return;
+    if (!ov || ov.ok === false || !$("mapSummaryGrid")) return;
     $("mapSummaryGrid").innerHTML = `
       <div class="stat-card"><div class="stat-label">卡片总数</div><div class="stat-value">${esc(ov.counts?.cards || 0)}</div></div>
       <div class="stat-card"><div class="stat-label">问题演变主线</div><div class="stat-value">${esc(ov.counts?.threads || 0)}</div></div>
-      <div class="stat-card"><div class="stat-label">已发现/证实关系</div><div class="stat-value">${esc(ov.counts?.relations || 0)}</div></div>
+      <div class="stat-card"><div class="stat-label">已发现/证实关系</div><div class="stat-value">${esc(ov.counts?.confirmedRelations ?? ov.counts?.relations ?? 0)} / ${esc(ov.counts?.relations || 0)}</div></div>
       <div class="stat-card"><div class="stat-label">待处理意见暂存</div><div class="stat-value">${esc(ov.counts?.openOpinions || 0)} / ${esc(ov.counts?.totalOpinions || 0)}</div></div>
     `;
-    const activeEl = $("mapActiveWorkList");
-    activeEl.innerHTML = (ov.activeWork || []).length
+    $("mapActiveWorkList").innerHTML = (ov.activeWork || []).length
       ? ov.activeWork.map((w) => `<div class="item-row"><strong>[${esc(w.status)}]</strong> ${esc(w.cardKey ? w.cardKey + " " : "")}${esc(w.title)}</div>`).join("")
       : `<div class="muted">暂无推进中事项</div>`;
+    // ★ 已结束与状态异常的事项单列，绝不冒充「正在做什么」。
+    if ((ov.activeWorkEnded || []).length) {
+      $("mapActiveWorkList").innerHTML += `<div class="muted">已结束事项 ${esc(ov.activeWorkEnded.length)} 条（不计入正在做什么）。</div>`;
+    }
+    if ((ov.activeWorkIssues || []).length) {
+      $("mapActiveWorkList").innerHTML += `<div class="item-row"><strong>事项状态异常（单列）</strong><span class="muted">${esc(ov.activeWorkIssues.map((w) => `${w.workId || w.id || "?"} ${w.status || ""}${w.reason ? "（" + w.reason + "）" : ""}`).join("；"))}</span></div>`;
+    }
 
     const thEl = $("mapThreadList");
     thEl.innerHTML = "";
-    for (const t of ov.threads || []) {
+    for (const t of ov.threadDetails || ov.threads || []) {
       const btn = document.createElement("button");
       btn.className = `item-row ${t.id === state.mapSelectedThreadId ? "active" : ""}`;
       btn.textContent = `${t.title} (${(t.items || []).length})`;
-      btn.onclick = () => { state.mapSelectedThreadId = t.id; renderMemoryMapTab(); };
+      btn.onclick = () => {
+        if (t.id !== state.mapSelectedThreadId) pushMapTrail();
+        state.mapSelectedThreadId = t.id;
+        renderMemoryMapTab();
+      };
       thEl.appendChild(btn);
     }
 
-    const curThread = (ov.threads || []).find((x) => x.id === state.mapSelectedThreadId);
-    $("mapThreadDetailTitle").textContent = curThread ? `主线沿革：${curThread.title}` : "选择左侧问题主线查看沿革与关系";
-    const bodyEl = $("mapThreadDetailBody");
-    bodyEl.innerHTML = "";
-    if (curThread) {
-      for (const it of curThread.items || []) {
-        const div = document.createElement("div");
-        div.className = "item-row";
-        div.innerHTML = `<span>${esc(it.cardKey ? it.cardKey + " · " : "")}${esc(it.title || it.ref)}</span>`;
-        const b = document.createElement("button");
-        b.className = "btn";
-        b.textContent = "展开原文";
-        b.onclick = () => expandConsoleMapFile(it.ref, 1, 60);
-        div.appendChild(b);
-        bodyEl.appendChild(div);
-      }
-      for (const r of curThread.relations || []) {
-        const p = document.createElement("div");
-        p.className = "muted";
-        p.textContent = `· ${r.fromCard || r.fromRef} —[${r.kind}/${r.source}]→ ${r.toCard || r.toRef}：${r.scopeNote || r.evidenceSnippet || ""}`;
-        bodyEl.appendChild(p);
+    const modeEl = $("mapModeTabs");
+    if (modeEl) {
+      modeEl.innerHTML = "";
+      for (const [mode, label] of MAP_READ_MODES) {
+        const chip = document.createElement("button");
+        chip.className = `chip ${state.mapMode === mode ? "active" : ""}`;
+        chip.textContent = label;
+        chip.onclick = () => {
+          if (state.mapMode !== mode) { pushMapTrail(); state.mapMode = mode; renderMemoryMapTab(); }
+        };
+        modeEl.appendChild(chip);
       }
     }
+    const backBtn = $("btnMapBack");
+    if (backBtn) backBtn.disabled = state.mapTrail.length === 0;
 
+    const body = $("mapModeBody");
+    if (!body) return;
+    body.innerHTML = "";
+    const th = currentThread();
+    const title = $("mapThreadDetailTitle");
+    if (title) title.textContent = th ? `主线：${th.title}（${th.status || "active"}）` : "选择左侧问题主线查看演变沿革与关系";
+
+    if (state.mapQueryRes) body.appendChild(renderMapQueryResult(state.mapQueryRes));
+
+    if (state.mapMode === "current") body.appendChild(renderMapCurrent(th));
+    else if (state.mapMode === "timeline") body.appendChild(renderMapTimeline(th));
+    else if (state.mapMode === "tree") body.appendChild(renderMapTree(th));
+    else if (state.mapMode === "object") body.appendChild(renderMapObject());
+    else if (state.mapMode === "diff") body.appendChild(renderMapDiff());
+    else body.appendChild(renderMapSide());
+
+    renderMapOpinions();
+  }
+
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+  function mapActionButton(label, onClick) {
+    const b = el("button", "btn", label);
+    b.onclick = onClick;
+    return b;
+  }
+  function mapExpandButton(row, label = "展开原文") {
+    return mapActionButton(label, () => expandConsoleMapFile({ address: row.address, ref: row.ref, scope: row.scope, version: row.version }));
+  }
+
+  function renderMapQueryResult(res) {
+    const box = el("div", "surface-block");
+    box.appendChild(el("h3", null, `地图检索结果（${(res.items || []).length}）`));
+    if (res.ok === false) {
+      box.appendChild(el("div", "muted", res.reason || "检索不可用。"));
+      return box;
+    }
+    for (const it of res.items || []) {
+      const row = el("div", "item-row");
+      row.appendChild(el("strong", null, `${it.cardKey || it.ref} · ${it.title}`));
+      if (it.hasRevision) row.appendChild(el("span", "tag tag-warn", "此处已改"));
+      if (it.hasCandidateRevision || mapSplitRevisions(it).candidates.length) row.appendChild(el("span", "tag tag-muted", "有候选修订·未确认"));
+      if (it.curated === false) row.appendChild(el("span", "tag tag-muted", "已收录·未整理"));
+      if (it.openOpinionsCount) row.appendChild(el("span", "tag tag-muted", `待澄清意见 ${it.openOpinionsCount}`));
+      row.appendChild(el("div", "muted", `依据：${it.why || "范围收录"}${it.status ? " · 状态 " + it.status : ""}`));
+      const split = mapSplitRevisions(it);
+      if (split.confirmed.length) row.appendChild(el("div", "muted", "已确证变更：" + split.confirmed.map(mapRelLabel).join("；")));
+      if (split.candidates.length) row.appendChild(el("div", "muted", "候选（未确认，不判已生效）：" + split.candidates.map(mapRelLabel).join("；")));
+      if (it.asOfSummary) {
+        const s = it.asOfSummary;
+        row.appendChild(el("div", "muted", `时点 ${s.asOf}：` +
+          ((s.applicableAtDate || []).length ? `当时已生效 ${s.applicableAtDate.length} 条（其中补录 ${s.applicableAtDate.filter((x) => x.backfilled).length} 条）` : "当时没有已生效的变更") +
+          ((s.errorFixes || []).length ? `；纠正误记 ${s.errorFixes.length} 条` : "") +
+          ((s.laterChanges || []).length ? `；之后才发生 ${s.laterChanges.length} 条` : "") +
+          ((s.candidates || []).length ? `；候选（未确认）${s.candidates.length} 条` : "") +
+          ((s.unknownEffectiveAt || []).length ? `；生效日未知 ${s.unknownEffectiveAt.length} 条` : "")));
+      }
+      if ((it.relatedNonEffect || []).length) row.appendChild(el("div", "muted", "仅共同依据、不判继承或替代：" + it.relatedNonEffect.map(mapRelLabel).join("；")));
+      const acts = el("div", "btn-group");
+      acts.appendChild(mapExpandButton(it, "展开连续原文"));
+      acts.appendChild(mapActionButton("对照原文", () => { pushMapTrail(); state.mapSideItem = it; state.mapMode = "side"; renderMemoryMapTab(); expandConsoleMapFile({ address: it.address, ref: it.ref, scope: it.scope, version: it.version }); }));
+      row.appendChild(acts);
+      box.appendChild(row);
+    }
+    return box;
+  }
+
+  function renderMapCurrent(th) {
+    const box = el("div", "stack-list");
+    if (!th) { box.appendChild(el("div", "muted", "选择左侧一条问题主线。")); return box; }
+    const items = (th.items || []).slice().sort(mapByTimeDesc);
+    const head = items[0];
+    box.appendChild(el("h3", null, "① 现行结论与条件"));
+    if (head) {
+      const card = el("div", "surface-block");
+      card.appendChild(el("strong", null, `目前结论：${head.cardKey ? head.cardKey + " · " : ""}${head.title || head.ref}`));
+      card.appendChild(el("div", "muted", `生效 ${head.at || "未知"} · 记录 ${head.recordedAt || "未知"}${head.status ? " · 状态 " + head.status : ""}`));
+      const acts = el("div", "btn-group");
+      acts.appendChild(mapExpandButton(head));
+      acts.appendChild(mapActionButton("对照原文", () => { pushMapTrail(); state.mapSideItem = head; state.mapMode = "side"; renderMemoryMapTab(); expandConsoleMapFile({ address: head.address, ref: head.ref, scope: head.scope }); }));
+      card.appendChild(acts);
+      box.appendChild(card);
+    }
+    const rels = (th.relations || state.mapOverview?.relations || []).filter((r) => MAP_EFFECT_KINDS.has(r.kind));
+    const turning = rels.slice().sort(mapByTimeDesc);
+    box.appendChild(el("h4", null, `关键转折（${turning.length}）`));
+    if (!turning.length) box.appendChild(el("div", "muted", "这条主线还没有已记录的影响有效性的转折。"));
+    for (const r of turning) {
+      const row = el("div", "item-row");
+      row.appendChild(el("div", null, mapRelLabel(r) + (r.confirmed === true ? "" : "（未确认）")));
+      row.appendChild(el("div", "muted", `${r.effectiveAt ? "生效 " + r.effectiveAt + " · " : ""}${r.recordedAt ? "记录 " + r.recordedAt + " · " : ""}${r.scopeNote || r.evidenceSnippet || "范围未标注"}`));
+      box.appendChild(row);
+    }
+    box.appendChild(el("h4", null, `其余相关记忆（${Math.max(0, items.length - 1)}）`));
+    for (const it of items.slice(1)) {
+      const row = el("div", "item-row");
+      row.appendChild(el("div", "muted", `${it.at ? "[" + it.at + "] " : ""}${it.cardKey ? it.cardKey + " · " : ""}${it.title || it.ref}`));
+      row.appendChild(mapExpandButton(it));
+      box.appendChild(row);
+    }
+    return box;
+  }
+
+  function renderMapTimeline(th) {
+    const box = el("div", "stack-list");
+    box.appendChild(el("h3", null, "② 时间顺序"));
+    if (!th) { box.appendChild(el("div", "muted", "选择左侧一条问题主线。")); return box; }
+    const items = (th.items || []).slice().sort(mapByTimeAsc);
+    if (!items.length) { box.appendChild(el("div", "muted", "这条主线暂无可排序的条目。")); return box; }
+    const list = el("ol", "item-list");
+    for (const it of items) {
+      const li = el("li", "item-row");
+      li.appendChild(el("strong", null, `${it.at || "时间未知"} · ${it.cardKey ? it.cardKey + " · " : ""}${it.title || it.ref}`));
+      li.appendChild(el("div", "muted", `记录于 ${it.recordedAt || "未知"}${it.status ? " · 状态 " + it.status : ""}`));
+      li.appendChild(mapExpandButton(it));
+      list.appendChild(li);
+    }
+    box.appendChild(list);
+    return box;
+  }
+
+  function renderMapTree(th) {
+    const box = el("div", "stack-list");
+    box.appendChild(el("h3", null, "③ 分支与合流"));
+    if (!th) { box.appendChild(el("div", "muted", "选择左侧一条问题主线。")); return box; }
+    const rels = (th.relations || []).filter((r) => r.kind !== "unrelated");
+    const incoming = new Map();
+    for (const r of rels) {
+      const to = String(r.toCard || r.toRef || "").toUpperCase();
+      if (!to) continue;
+      incoming.set(to, (incoming.get(to) || 0) + 1);
+    }
+    box.appendChild(el("div", "muted", "分支 = 同一判断按条件分开；合流 = 多条来源指向同一张卡。范围不明时只标未知，不替你判归属。"));
+    box.appendChild(el("h4", null, `关系边（${rels.length}）`));
+    if (!rels.length) box.appendChild(el("div", "muted", "这条主线还没有已记录的关系边。"));
+    for (const r of rels) {
+      const row = el("div", "item-row");
+      row.appendChild(el("div", null, mapRelLabel(r) + (r.confirmed === true ? "" : "（未确认）")));
+      if (r.condition) row.appendChild(el("div", "muted", "适用条件：" + r.condition));
+      row.appendChild(el("div", "muted", r.scopeNote || r.evidenceSnippet || "范围未标注"));
+      box.appendChild(row);
+    }
+    const forks = rels.filter((r) => MAP_EFFECT_KINDS.has(r.kind) && r.condition);
+    box.appendChild(el("h4", null, `分叉（${forks.length}）`));
+    if (!forks.length) box.appendChild(el("div", "muted", "没有按条件分叉的记录。"));
+    for (const r of forks) box.appendChild(el("div", "muted", `${r.fromCard || r.fromRef} 按「${r.condition}」分出 → ${r.toCard || r.toRef}`));
+    const merges = [...incoming.entries()].filter(([, n]) => n >= 2);
+    box.appendChild(el("h4", null, `合流（${merges.length}）`));
+    if (!merges.length) box.appendChild(el("div", "muted", "没有多条来源指向同一张卡的情况。"));
+    for (const [key, n] of merges) box.appendChild(el("div", "muted", `${key} 收到 ${n} 条来源；先回查原始依据，仍不能判定才并列未决（M43）。`));
+    return box;
+  }
+
+  function renderMapObject() {
+    const box = el("div", "stack-list");
+    box.appendChild(el("h3", null, "④ 以对象为中心"));
+    const bar = el("div", "toolbar-row");
+    const input = el("input", "fluent-input");
+    input.type = "search";
+    input.value = state.mapObjectQuery || "";
+    input.placeholder = "输入对象、别称、卡号或一句原话…";
+    input.setAttribute("aria-label", "对象或原话片段");
+    input.oninput = (e) => { state.mapObjectQuery = e.target.value; };
+    input.onkeydown = (e) => { if (e.key === "Enter") runConsoleMapObject(false); };
+    bar.appendChild(input);
+    bar.appendChild(mapActionButton("查周围相关", () => runConsoleMapObject(false)));
+    bar.appendChild(mapActionButton("展开全部出现", () => runConsoleMapObject(true)));
+    box.appendChild(bar);
+    const res = state.mapObjectRes;
+    if (!res) { box.appendChild(el("div", "muted", "输入对象后查周围直接相关的记忆；同一句原话的出现次数与时间范围一并给出。")); return box; }
+    box.appendChild(renderMapQueryResult(res));
+    const occ = state.mapOccRes;
+    if (occ && occ.ok) {
+      box.appendChild(el("h4", null, `出现过 ${occ.totalOccurrences} 次（独立证据 ${occ.independentCount} · 转存副本 ${occ.copyCount}）`));
+      if (occ.timeRange) box.appendChild(el("div", "muted", `时间范围：${occ.timeRange.from} ~ ${occ.timeRange.to}`));
+      if (occ.representative) {
+        const rep = el("div", "surface-block");
+        rep.appendChild(el("strong", null, `代表原文（${occ.representative.role}）`));
+        rep.appendChild(el("div", null, occ.representative.text));
+        rep.appendChild(mapExpandButton(occ.representative, "定位原文"));
+        box.appendChild(rep);
+      }
+      for (const o of occ.occurrences || []) {
+        const row = el("div", "item-row");
+        row.appendChild(el("div", "muted", `[${o.at || "时间未知"}] ${o.role} · ${o.ref} L${o.line}`));
+        row.appendChild(mapActionButton("定位", () => expandConsoleMapFile({ address: o.address, ref: o.ref, scope: o.scope, line: o.line })));
+        box.appendChild(row);
+      }
+      if (occ.collapsed) box.appendChild(el("div", "muted", "已折叠重复出现；点「展开全部出现」按时间列全部并标转存与独立证据（M50/M72）。"));
+    } else if (occ) {
+      box.appendChild(el("div", "muted", "出现统计：" + (occ.reason || "该端未提供出现统计。")));
+    }
+    return box;
+  }
+
+  function renderMapDiff() {
+    const box = el("div", "stack-list");
+    box.appendChild(el("h3", null, "⑤ 两时点对比"));
+    const bar = el("div", "toolbar-row");
+    const from = el("input", "fluent-input");
+    from.type = "date";
+    from.value = state.mapDiffFrom || "";
+    from.setAttribute("aria-label", "起（YYYY-MM-DD）");
+    from.onchange = (e) => { state.mapDiffFrom = e.target.value; };
+    const to = el("input", "fluent-input");
+    to.type = "date";
+    to.value = state.mapDiffTo || "";
+    to.setAttribute("aria-label", "止（YYYY-MM-DD）");
+    to.onchange = (e) => { state.mapDiffTo = e.target.value; };
+    bar.appendChild(from);
+    bar.appendChild(to);
+    bar.appendChild(mapActionButton("对比", runConsoleMapDiff));
+    bar.appendChild(el("span", "muted", state.mapSelectedThreadId ? "范围：当前主线" : "范围：全图"));
+    box.appendChild(bar);
+    const res = state.mapDiffRes;
+    if (!res) { box.appendChild(el("div", "muted", "选两个日期，看这段时间内新增、撤销和纠正了什么。")); return box; }
+    if (res.ok === false) { box.appendChild(el("div", "muted", res.reason || "对比失败。")); return box; }
+    box.appendChild(el("div", "muted", `${res.fromDate} → ${res.toDate}${res.threadId ? " · 主线 " + res.threadId : " · 全图"}`));
+    for (const [label, list] of [["新增", res.added], ["修订", res.revised], ["撤销/替代", res.revoked], ["纠正误记", res.errorCorrected]]) {
+      box.appendChild(el("h4", null, `${label}（${(list || []).length}）`));
+      if (!(list || []).length) { box.appendChild(el("div", "muted", "无")); continue; }
+      for (const r of list) {
+        const row = el("div", "item-row");
+        row.appendChild(el("div", "muted", r.cardKey ? `${r.cardKey} · ${r.title || ""}${r.date ? " · " + r.date : ""}` : mapRelLabel(r)));
+        if (r.address) row.appendChild(mapExpandButton(r));
+        box.appendChild(row);
+      }
+    }
+    for (const [label, list] of [["候选（未确认，不判已生效）", res.candidates], ["生效日未知（不静默当补记日期）", res.unknownEffectiveAt || res.unknownDate]]) {
+      box.appendChild(el("h4", null, `${label}（${(list || []).length}）`));
+      for (const r of list || []) box.appendChild(el("div", "muted", mapRelLabel(r)));
+    }
+    return box;
+  }
+
+  function renderMapSide() {
+    const box = el("div", "stack-list");
+    box.appendChild(el("h3", null, "⑥ 原文与归纳对照"));
+    const grid = el("div", "map-side");
+    const left = el("div", "map-side-col");
+    left.appendChild(el("h4", null, "地图归纳"));
+    const item = state.mapSideItem;
+    if (item) {
+      left.appendChild(el("strong", null, `${item.cardKey || item.ref || ""} · ${item.title || ""}`));
+      if (item.why) left.appendChild(el("div", "muted", "依据：" + item.why));
+      left.appendChild(el("div", null, item.excerpt || "弱候选不给整段原文，只给标题、理由和入口（M93）。"));
+      const split = mapSplitRevisions(item);
+      if (split.confirmed.length) left.appendChild(el("div", "muted", "已确证变更：" + split.confirmed.map(mapRelLabel).join("；")));
+      if (split.candidates.length) left.appendChild(el("div", "muted", "候选（未确认）：" + split.candidates.map(mapRelLabel).join("；")));
+    } else {
+      left.appendChild(el("div", "muted", "在检索结果或主线条目上点「对照原文」，这里显示地图归纳。"));
+    }
+    const right = el("div", "map-side-col");
+    right.appendChild(el("h4", null, "原文（按行定位）"));
+    const ex = state.mapExpandState;
+    if (ex && ex.ok) {
+      right.appendChild(el("div", "muted", `${ex.ref || ""} L${ex.startLine || 1}–${ex.endLine || 1}${ex.versionChanged ? " · " + (ex.versionWarning || "原件版本已变化") : ""}`));
+      const pre = el("pre", "mono-box", ex.text || "");
+      right.appendChild(pre);
+    } else {
+      right.appendChild(el("div", "muted", ex?.reason || "尚未展开原文。"));
+    }
+    grid.appendChild(left);
+    grid.appendChild(right);
+    box.appendChild(grid);
+    return box;
+  }
+
+  function renderMapOpinions() {
     const opEl = $("mapOpinionList");
+    if (!opEl) return;
     opEl.innerHTML = "";
     if (!state.opinions.length) {
       opEl.innerHTML = `<div class="muted">当前项目暂无暂存意见。</div>`;
-    } else {
-      for (const o of state.opinions.slice().reverse()) {
-        const row = document.createElement("div");
-        row.className = "surface-block";
-        row.innerHTML = `<div><strong>[${esc(o.status)}] ${esc(o.targetCard || o.targetRef || "项目整体")}</strong> <span class="muted">${esc(o.createdAt)} · 来源 ${esc(o.sourceSurface)}</span></div><div style="margin:6px 0;">${esc(o.text)}</div>`;
-        const act = document.createElement("div");
-        act.className = "btn-group";
-        if (o.status === "open") {
-          const bDis = document.createElement("button");
-          bDis.className = "btn";
-          bDis.textContent = "标记忽略";
-          bDis.onclick = async () => {
-            await api("/api/opinions", { method: "POST", body: { projectRoot: state.currentProject, op: "dismiss", id: o.id } });
-            loadMemoryMapTab();
-          };
-          act.appendChild(bDis);
-        }
-        const bDel = document.createElement("button");
-        bDel.className = "btn";
-        bDel.textContent = "删除";
-        bDel.onclick = async () => {
-          await api("/api/opinions", { method: "POST", body: { projectRoot: state.currentProject, op: "delete", id: o.id } });
+      return;
+    }
+    for (const o of state.opinions.slice().reverse()) {
+      const row = document.createElement("div");
+      row.className = "surface-block";
+      row.innerHTML = `<div><strong>[${esc(o.status)}] ${esc(o.targetCard || o.targetRef || "项目整体")}</strong> <span class="muted">${esc(o.createdAt)} · 来源 ${esc(o.sourceSurface)}${o.targetVersion ? " · 版本 " + esc(o.targetVersion) : ""}</span></div><div style="margin:6px 0;">${esc(o.text)}</div>` +
+        (o.selectedText ? `<div class="muted">选中原文：${esc(o.selectedText)}</div>` : "") +
+        (o.contextSnippet && o.contextSnippet !== o.selectedText ? `<div class="muted">当时上下文：${esc(o.contextSnippet)}</div>` : "") +
+        (o.returnLocation ? `<div class="muted">返回位置：${esc(o.returnLocation)}</div>` : "") +
+        (o.resolution?.userReply ? `<div class="muted">澄清答复：${esc(o.resolution.userReply)}</div>` : "");
+      const act = document.createElement("div");
+      act.className = "btn-group";
+      if (o.status === "open") {
+        const reply = document.createElement("textarea");
+        reply.className = "code-editor";
+        reply.style.minHeight = "60px";
+        reply.style.marginTop = "6px";
+        reply.placeholder = "已问过并得到答复？写下答复再结束这条意见（保留问答，M65）";
+        reply.value = state.mapReply?.[o.id] || "";
+        reply.oninput = (e) => { state.mapReply = { ...(state.mapReply || {}), [o.id]: e.target.value }; };
+        row.appendChild(reply);
+        const bResolve = document.createElement("button");
+        bResolve.className = "btn";
+        bResolve.textContent = "记录答复并结束";
+        bResolve.onclick = async () => {
+          const userReply = (state.mapReply?.[o.id] || "").trim();
+          if (!userReply) return showToast("先写下澄清答复", true);
+          await api("/api/opinions", { method: "POST", body: { projectRoot: state.currentProject, op: "resolve", id: o.id, userReply } });
+          state.mapReply = { ...(state.mapReply || {}), [o.id]: "" };
           loadMemoryMapTab();
         };
-        act.appendChild(bDel);
-        row.appendChild(act);
-        opEl.appendChild(row);
+        act.appendChild(bResolve);
+        const bDis = document.createElement("button");
+        bDis.className = "btn";
+        bDis.textContent = "标记忽略";
+        bDis.onclick = async () => {
+          await api("/api/opinions", { method: "POST", body: { projectRoot: state.currentProject, op: "dismiss", id: o.id } });
+          loadMemoryMapTab();
+        };
+        act.appendChild(bDis);
       }
+      const bDel = document.createElement("button");
+      bDel.className = "btn";
+      bDel.textContent = "删除";
+      bDel.onclick = async () => {
+        await api("/api/opinions", { method: "POST", body: { projectRoot: state.currentProject, op: "delete", id: o.id } });
+        loadMemoryMapTab();
+      };
+      act.appendChild(bDel);
+      row.appendChild(act);
+      opEl.appendChild(row);
     }
   }
 
-  async function expandConsoleMapFile(ref, startLine, endLine) {
-    if (!state.currentProject || !ref) return;
+  async function runConsoleMapQuery() {
+    if (!state.currentProject) return;
+    const query = ($("mapQueryInput")?.value || "").trim();
+    state.mapQueryText = query;
+    if (!query) { state.mapQueryRes = null; renderMemoryMapTab(); return; }
     try {
-      const r = await api(`/api/map/expand?projectRoot=${encodeURIComponent(state.currentProject)}&ref=${encodeURIComponent(ref)}&startLine=${startLine}&endLine=${endLine}`);
+      state.mapQueryRes = await api(`/api/map/query?${mapQ()}&query=${encodeURIComponent(query)}&limit=20`);
+      renderMemoryMapTab();
+    } catch (e) {
+      showToast(`地图检索失败: ${e.message}`, true);
+    }
+  }
+
+  async function runConsoleMapObject(expandAll) {
+    if (!state.currentProject) return;
+    const query = (state.mapObjectQuery || "").trim();
+    if (!query) return showToast("先输入对象或原话片段", true);
+    try {
+      const [q, occ] = await Promise.all([
+        api(`/api/map/query?${mapQ()}&query=${encodeURIComponent(query)}&limit=20`),
+        api(`/api/map/occurrences?${mapQ()}&query=${encodeURIComponent(query)}&expandAll=${expandAll ? "true" : "false"}`).catch((e) => ({ ok: false, reason: e.message })),
+      ]);
+      state.mapObjectRes = q;
+      state.mapOccRes = occ;
+      renderMemoryMapTab();
+    } catch (e) {
+      showToast(`对象检索失败: ${e.message}`, true);
+    }
+  }
+
+  async function runConsoleMapDiff() {
+    if (!state.currentProject) return;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(state.mapDiffFrom || "") || !/^\d{4}-\d{2}-\d{2}$/.test(state.mapDiffTo || "")) {
+      return showToast("对比需要两个 YYYY-MM-DD 日期", true);
+    }
+    try {
+      const p = `${mapQ()}&fromDate=${encodeURIComponent(state.mapDiffFrom)}&toDate=${encodeURIComponent(state.mapDiffTo)}` +
+        (state.mapSelectedThreadId ? `&threadId=${encodeURIComponent(state.mapSelectedThreadId)}` : "");
+      state.mapDiffRes = await api(`/api/map/diff?${p}`);
+      renderMemoryMapTab();
+    } catch (e) {
+      showToast(`时点对比失败: ${e.message}`, true);
+    }
+  }
+
+  async function expandConsoleMapFile(opts = {}) {
+    if (!state.currentProject) return;
+    const p = new URLSearchParams({ projectRoot: state.currentProject });
+    if (opts.address) p.set("address", opts.address);
+    if (opts.ref) p.set("ref", opts.ref);
+    if (opts.scope) p.set("scope", opts.scope);
+    if (opts.version) p.set("version", opts.version);
+    if (opts.line) p.set("line", String(opts.line));
+    if (opts.startLine) p.set("startLine", String(opts.startLine));
+    if (opts.endLine) p.set("endLine", String(opts.endLine));
+    try {
+      const r = await api(`/api/map/expand?${p.toString()}`);
       state.mapExpandState = r;
-      $("mapExpandPre").textContent = r.text || r.reason || "";
-      $("btnMapExpandPrev").disabled = !r.prevPage;
-      $("btnMapExpandNext").disabled = !r.nextPage;
-      $("mapExpandBox").classList.remove("hidden");
+      if ($("mapExpandPre")) $("mapExpandPre").textContent = r.text || r.reason || "";
+      if ($("btnMapExpandPrev")) $("btnMapExpandPrev").disabled = !r.prevPage;
+      if ($("btnMapExpandNext")) $("btnMapExpandNext").disabled = !r.nextPage;
+      if ($("mapExpandBox")) $("mapExpandBox").classList.remove("hidden");
+      if (state.mapMode === "side") renderMemoryMapTab();
     } catch (e) {
       showToast(`展开原文失败: ${e.message}`, true);
     }
   }
 
   if ($("btnRefreshMap")) $("btnRefreshMap").onclick = loadMemoryMapTab;
-  if ($("btnMapExpandClose")) $("btnMapExpandClose").onclick = () => $("mapExpandBox").classList.add("hidden");
+  if ($("btnMapCuratePlan")) $("btnMapCuratePlan").onclick = async () => {
+    if (!state.currentProject) return;
+    try {
+      const res = await api("/api/map/curate", { method: "POST", body: JSON.stringify({ projectRoot: state.currentProject, curateAction: "plan" }) });
+      const pending = res.pendingCount ?? res.pending?.length ?? 0;
+      const curated = res.curatedCount ?? 0;
+      showToast(`整理评估：待核实 ${pending} 项 · 已整理 ${curated} 项（建议批大小 ${res.recommendedBatchSize || 15}）`);
+    } catch (e) {
+      showToast(`评估整理失败: ${e.message}`, true);
+    }
+  };
+  if ($("btnMapRenderOffline")) $("btnMapRenderOffline").onclick = async () => {
+    if (!state.currentProject) return;
+    try {
+      const res = await api("/api/map/curate", { method: "POST", body: JSON.stringify({ projectRoot: state.currentProject, curateAction: "render_offline" }) });
+      showToast(res.ok ? `离线总图已刷新：${res.mapRel || "_memory-map/MAP.md"}（${res.threadPages?.length ?? 0} 条主线页）` : `刷新失败：${res.reason || ""}`, !res.ok);
+      await loadMemoryMapTab();
+    } catch (e) {
+      showToast(`刷新离线总图失败: ${e.message}`, true);
+    }
+  };
+  if ($("btnMapQuery")) $("btnMapQuery").onclick = runConsoleMapQuery;
+  if ($("mapQueryInput")) $("mapQueryInput").onkeydown = (e) => { if (e.key === "Enter") runConsoleMapQuery(); };
+  if ($("btnMapBack")) $("btnMapBack").onclick = popMapTrail;
+  if ($("btnMapExpandClose")) $("btnMapExpandClose").onclick = () => { state.mapExpandState = null; $("mapExpandBox").classList.add("hidden"); if (state.mapMode === "side") renderMemoryMapTab(); };
   if ($("btnMapExpandPrev")) $("btnMapExpandPrev").onclick = () => {
     const p = state.mapExpandState?.prevPage;
-    if (p) expandConsoleMapFile(p.ref, p.startLine, p.endLine);
+    if (p) expandConsoleMapFile({ ref: p.ref, startLine: p.startLine, endLine: p.endLine });
   };
   if ($("btnMapExpandNext")) $("btnMapExpandNext").onclick = () => {
     const p = state.mapExpandState?.nextPage;
-    if (p) expandConsoleMapFile(p.ref, p.startLine, p.endLine);
+    if (p) expandConsoleMapFile({ ref: p.ref, startLine: p.startLine, endLine: p.endLine });
   };
   if ($("btnSubmitOpinion")) $("btnSubmitOpinion").onclick = async () => {
     if (!state.currentProject) return showToast("请先选择顶部项目", true);
     const text = $("opinionTextInput").value.trim();
     if (!text) return showToast("意见内容不能为空", true);
     try {
+      const selectedText = String(window.getSelection?.() || "").trim();
+      const side = state.mapSideItem;
+      const ex = state.mapExpandState;
       await api("/api/opinions", {
         method: "POST",
         body: {
           projectRoot: state.currentProject,
           op: "add",
           text,
-          targetCard: $("opinionTargetCardInput").value.trim() || null,
-          targetRef: $("opinionTargetRefInput").value.trim() || null,
+          targetCard: $("opinionTargetCardInput").value.trim() || side?.cardKey || null,
+          targetRef: $("opinionTargetRefInput").value.trim() || side?.ref || null,
+          selectedText: selectedText ? selectedText.slice(0, 600) : null,
+          contextSnippet: (selectedText || side?.excerpt || ex?.text || "").slice(0, 600) || null,
+          targetVersion: ex?.version || side?.version || null,
+          page: "console:map:" + state.mapMode,
+          returnLocation: state.mapSelectedThreadId ? "map/" + state.mapSelectedThreadId : "map",
           sourceSurface: "ledger-core-console",
         },
       });

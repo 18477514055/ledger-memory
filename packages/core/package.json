@@ -1,6 +1,6 @@
 {
   "name": "@ledger-memory/core",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "type": "module",
   "description": "Ledger Memory 跨平台零依赖核心引擎：V5 记忆状态、动态唤醒、分层归档和共享生命周期；兼容 V4 与 DSH 旧清单、双品牌指纹、日志、胶囊回查、六维锚定和按平台配置的压后焦点保护。",
   "main": "src/index.js",

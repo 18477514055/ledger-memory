@@ -29,18 +29,21 @@ pi-ledger-memory
 
 `display: false` 指 Pi 界面隐藏，**不是不存储**：自定义消息会参与 Pi 的会话历史并进入模型上下文。L4 按设置记录用户输入；需要关闭时修改 Pi 的 `logLevels.L4`。`before_agent_start` 面向发起运行的提示，不承诺每条流式插队消息都单独触发。扩展不发起额外的独立模型调用；启用收尾追回会让 Pi 本身多执行一次请求。
 
-## 23 个原生工具
+## 25 个原生工具
 
 | 范围 | 工具 |
 |---|---|
 | 项目 | `ledger_status`、`ledger_init`、`ledger_lock`、`ledger_conform`、`ledger_migrate` |
 | 读写与检索 | `ledger_read`、`ledger_write`、`ledger_archive`、`ledger_search`、`ledger_index` |
 | 卡片与扩展 | `ledger_goals`、`ledger_lessons`、`ledger_extension` |
+| 大记忆地图与意见 | `ledger_map`、`ledger_opinions` |
 | 记录与交接 | `ledger_note`、`ledger_log`、`ledger_log_write`、`ledger_handoff` |
 | 上下文 | `ledger_triage`、`ledger_compact`、`ledger_recall`、`ledger_checkpoint` |
 | 原则 | `ledger_propose_principle`、`ledger_principles_access` |
 
-- `ledger_write` 默认追加到 `active`；`journal` 只追加。决策支持 `v5` 元数据；改已有决策需 `entry` 与最新 `ifMatch`。`ledger_write` / `ledger_log_write` 成功后可同时更新 `hotState`，例如 `{"cursor":"定位到事件分发","nextAction":"补回归"}`。
+- `ledger_write` 默认追加到 `active`；`journal` 只追加。`target="active"` 支持 Phase 1 稳定事项 `workItem` 与 `workAction`（`list`/`read`/`merge`/`restore`/`maintain`）。决策支持 `v5` 元数据；改已有决策需 `entry` 与最新 `ifMatch`。`ledger_write` / `ledger_log_write` 成功后可同时更新 `hotState`，例如 `{"cursor":"定位到事件分发","nextAction":"补回归"}`。
+- `ledger_read` 读单卡时会自动附带大记忆地图的修订/候选沿革与开放意见注记（不改动原卡正文）。`ledger_search` 支持 `unified`（13 面统一检索）、`evidence`（跨面证据与冲突提示）与 `external`（项目源码/文档）。
+- `ledger_map` 暴露大记忆地图全部 10 项操作（`overview`/`query`/`expand`/`occurrences`/`diff`/`relate`/`register_note`/`curate`/`origin`/`audit`）；`ledger_opinions` 读写项目级共用意见暂存（`list`/`add`/`resolve`/`dismiss`/`delete`），仅在用户主动询问或点名处理时使用。
 - `ledger_archive` 可先传 `{"plan":true}`，再以当前 `ifRevision` 和 `blocks` 归档。`ledger_lessons` 支持 `add/revise/supersede/retire`，`rm` 是逻辑退役。`ledger_migrate` 的 `v5` 获取批次，`v5_commit` 提交；无剩余任务时 Core 可完成版本升级。V5 状态文件和块归档需要隔离记忆目录。
 - `ledger_compact` 只在通过门控后发起 Pi 异步压缩，`requested` 不代表成功。`ledger_recall` 读取当前 Pi 分支，不接收任意文件路径；`index` 后按 `events` + `seqs` 查文字。序号从当前分支条目 0 起，不是 DSH 历史事件编号；不返回模型思考块或图片。
 - `ledger_checkpoint` 在 TUI/RPC 通过 `ctx.ui.select` 询问使用者，非交互模式只返回选项，不代选、不自动执行。`ledger_principles_access` 只查授权状态，不能自行放权。原则提案需使用者在工作台审批；直接写入须工作台限时授权。钩子是防误操作措施，不是操作系统访问控制。

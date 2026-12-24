@@ -3,12 +3,14 @@ import path from 'node:path';
 import { normalizeSessionKey, withFileLock, withProjectWriter, shaHex, resolveRealSafe, isUnderReal } from './utils.js';
 import { refuseMemoryRoleCollision } from './memory-role-guard.js';
 import { readManifest, resolveProjectPaths, writeManifest } from './project.js';
-import { readCoreDocument, archiveActiveEntries, splitChangeRegister } from './ledger.js';
+import { readCoreDocument, writeActiveLedger, appendJournalEntry, archiveActiveEntries, splitChangeRegister } from './ledger.js';
 import { listCards, nextCardKey, readCard, writeCard } from './cards.js';
 import { appendActivityLog } from './logs-capsule.js';
 import { nextV5UpgradeBatch, commitV5UpgradeBatch, rebindV5ProjectCards, V5_PROTOCOL_VERSION } from './v5-protocol.js';
 import { buildV5BlockArchivePlan, evaluateV5CoolingCandidates, extractV5ActiveBlocks, readV5WorkMeter } from './v5-cooling.js';
 import { updateV5SessionHotState } from './v5-state.js';
+import { writeItem, runWorkAction } from './work-items.js';
+import { buildCoreProjectInfo } from './memory-map.js';
 
 const fail = error => ({ ok: false, error });
 const serial = (root, fn) => withFileLock(`v5-${shaHex(resolveRealSafe(root))}`, fn, { staleMs: 120000 });
@@ -133,9 +135,57 @@ function decision(root, a, sid) {
   return writeCard(root, 'decisions', key, payload);
 }
 
+function workItemWrite(root, a, sid) {
+  const target = a.target === 'ledger' ? 'active' : (a.target || 'active');
+  if (a.workAction !== undefined) {
+    if (target !== 'active') return fail('workAction 仅适用于 active。');
+    const info = buildCoreProjectInfo(root);
+    return runWorkAction(workItemContext(root, sid), info, a);
+  }
+  if (target !== 'active' || ['content', 'fields', 'entry', 'ifMatch', 'mode', 'v5'].some(k => a[k] !== undefined) || a.preview === true) {
+    return fail('workItem 仅适用于 active；不要同时传 content、mode 或编辑器参数。');
+  }
+  const info = buildCoreProjectInfo(root);
+  return writeItem(workItemContext(root, sid), info, a);
+}
+
+function workItemContext(root, sid) {
+  return {
+    inspect: () => buildCoreProjectInfo(root),
+    session: sid,
+    write: (wArgs = {}, internal = {}) => {
+      const t = wArgs.target === 'ledger' ? 'active' : (wArgs.target || 'active');
+      if (t === 'active') {
+        if (internal?.expectedRaw !== undefined) {
+          const cur = readCoreDocument(root, 'active');
+          if (cur?.raw !== undefined && cur.raw !== internal.expectedRaw) {
+            return { ok: false, stale: true, error: '活跃台账已被其他写入更改，请重新读取。' };
+          }
+        }
+        return writeActiveLedger(root, {
+          content: wArgs.content ?? '',
+          mode: wArgs.mode || 'replace',
+          ifRevision: wArgs.ifRevision,
+          conversationId: sid,
+          onBeforeWrite: internal?.prepare,
+        });
+      }
+      if (t === 'journal') {
+        return appendJournalEntry(root, { content: wArgs.content ?? '', conversationId: sid });
+      }
+      if (t === 'decisions') {
+        return decision(root, wArgs, sid);
+      }
+      return fail(`workItem 不支持的子目标：${t}`);
+    },
+  };
+}
+
 /** Return undefined only for requests belonging to the legacy dispatcher. */
 export function runV5Tool(name, args = {}, { projectRoot, sessionId, platform } = {}) {
-  const handler = name === 'ledger_archive' && (args.plan || args.blocks !== undefined) ? archive
+  const isWorkOp = name === 'ledger_write' && (args.workItem !== undefined || args.workAction !== undefined);
+  const handler = isWorkOp ? workItemWrite
+    : name === 'ledger_archive' && (args.plan || args.blocks !== undefined) ? archive
     : name === 'ledger_migrate' && ['v5','v5_commit','rebind_project'].includes(args.op) ? migrate
     : name === 'ledger_lessons' ? lessons : name === 'ledger_write' && args.target === 'decisions' ? decision : null;
   if (!handler) return undefined;
